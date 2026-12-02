@@ -1,0 +1,82 @@
+/*
+ * commands.hpp
+ *
+ * @brief Decoding of the ASCII commands received over the USB virtual COM port.
+ *
+ * The received text ("key:value;key:value;...") is split by parseString()
+ * (communication.h) and every known key is stored in a CommandSet. This module
+ * has no knowledge of the motor, controller or servo; the caller decides what
+ * to do with the decoded values.
+ *
+ * Known keys:
+ *   speed    - speed setpoint [RPM], sign selects direction
+ *   steering - servo position -1..1
+ *   active   - on: enable motor driver, off: disable
+ *   brake    - on: stop motor and reset PID, off: enable driver
+ *   kp/ki/kd - PID gains
+ *   kdf      - cutoff [Hz] of the low pass in the PID derivative path (0 = off)
+ *   pwm      - open-loop PWM compare value (sign = direction), 0 = back to PID
+ *   debug    - on: debug output, run without keep-alive
+ *   ckp/cki  - gains of the inner current PI (duty counts per mA, per mA*s)
+ *   imax     - current limit [A] of the speed control (0 .. 7 A)
+ *   iff      - friction feed-forward current [A] at low speed (0 = off)
+ *   kpl/kil  - speed PID gains at low speed (gain scheduling, see main.cpp)
+ * A switch value counts as "on" when it is >= COMMAND_SWITCH_THRESHOLD.
+ * Unknown keys are ignored. If a key appears more than once, the last value wins.
+ */
+
+#ifndef INC_COMMANDS_HPP_
+#define INC_COMMANDS_HPP_
+
+#include <stdint.h>
+
+/// Switch commands (active, brake, debug) are "on" at or above this value.
+#define COMMAND_SWITCH_THRESHOLD 0.5f
+
+/// Identifier of every known command key (index into CommandSet::value).
+enum CommandId : uint8_t
+{
+	CMD_SPEED,
+	CMD_STEERING,
+	CMD_ACTIVE,
+	CMD_BRAKE,
+	CMD_KP,
+	CMD_KI,
+	CMD_KD,
+	CMD_KDF,
+	CMD_PWM,
+	CMD_DEBUG,
+	CMD_CKP,
+	CMD_CKI,
+	CMD_IMAX,
+	CMD_IFF,
+	CMD_KPL,
+	CMD_KIL,
+	CMD_COUNT ///< Number of known commands (not a command).
+};
+
+/**
+ * @brief Decoded command values of one received command string.
+ */
+struct CommandSet
+{
+	uint16_t receivedMask;  ///< Bit n set = command with CommandId n was received.
+	float value[CMD_COUNT]; ///< Value per command; valid only if its bit is set.
+
+	/** @brief true if the command was contained in the received string. */
+	bool has(CommandId id) const { return (receivedMask >> id) & 1U; }
+	/** @brief Received value of the command (only valid if has(id)). */
+	float get(CommandId id) const { return value[id]; }
+	/** @brief Switch interpretation of the value: true if >= COMMAND_SWITCH_THRESHOLD. */
+	bool isOn(CommandId id) const { return value[id] >= COMMAND_SWITCH_THRESHOLD; }
+};
+
+/**
+ * @brief Decode a received command string.
+ * @param text     Null-terminated command string "key:value;...".
+ * @param commands Output; cleared first, then filled with all known keys found.
+ * @return Number of known commands found (unknown keys are not counted).
+ */
+uint8_t parseCommands(const char *text, CommandSet &commands);
+
+#endif /* INC_COMMANDS_HPP_ */
