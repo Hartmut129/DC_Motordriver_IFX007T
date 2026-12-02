@@ -1,0 +1,63 @@
+/*
+ * commands.cpp
+ *
+ * @brief Decoding of the ASCII commands received over the USB virtual COM port.
+ *        See commands.hpp for the list of known keys.
+ */
+
+#include "commands.hpp"
+
+#include <string.h>
+
+#include "communication.h"
+
+static_assert(CMD_COUNT <= 16, "receivedMask (uint16_t) has one bit per command");
+
+/// Key string of every command, in CommandId order.
+static const char *const commandKeys[CMD_COUNT] = {
+	"speed",	// CMD_SPEED
+	"steering", // CMD_STEERING
+	"active",	// CMD_ACTIVE
+	"brake",	// CMD_BRAKE
+	"kp",		// CMD_KP
+	"ki",		// CMD_KI
+	"kd",		// CMD_KD
+	"kdf",		// CMD_KDF
+	"pwm",		// CMD_PWM
+	"debug",	// CMD_DEBUG
+	"ckp",		// CMD_CKP
+	"cki",		// CMD_CKI
+	"imax",		// CMD_IMAX
+	"iff",		// CMD_IFF
+	"kpl",		// CMD_KPL
+	"kil",		// CMD_KIL
+};
+
+/// Split key/value pairs of the last command string.
+static KeyValueList pairList;
+
+uint8_t parseCommands(const char *text, CommandSet &commands)
+{
+	commands.receivedMask = 0;
+	uint8_t knownCount = 0;
+
+	size_t pairCount = (size_t)parseString(text, &pairList);
+
+	// Look up every received key in the command table and store its value
+	for (size_t pairIndex = 0; pairIndex < pairCount; pairIndex++)
+	{
+		const KeyValue &pair = pairList.pairs[pairIndex];
+		for (uint8_t id = 0; id < CMD_COUNT; id++)
+		{
+			if (strcmp(pair.key, commandKeys[id]) == 0)
+			{
+				commands.value[id] = pair.value;
+				commands.receivedMask |= (uint16_t)(1U << id); // mark command as received
+				knownCount++;
+				break;
+			}
+		}
+	}
+
+	return knownCount;
+}
