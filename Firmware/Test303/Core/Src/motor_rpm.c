@@ -52,6 +52,36 @@ static void setSpeedWindow(uint8_t ticks)
 	NVIC_EnableIRQ(TIM4_IRQn);
 }
 
+/* Median filter of the speed (all encoder types). Used only in the update ISR
+ * and in initMotorRPM() before the interrupt runs. */
+static int32_t medianRing[SPEED_MEDIAN_SAMPLES]; ///< Last unfiltered speed values [rpm].
+static uint8_t medianIndex = 0;                   ///< Next slot to write in medianRing.
+
+/** @brief Store a new unfiltered speed and return the median of the last SPEED_MEDIAN_SAMPLES values [rpm]. */
+static int32_t medianSpeed(int32_t rawRpm)
+{
+	medianRing[medianIndex] = rawRpm;
+	medianIndex++;
+	if (medianIndex >= SPEED_MEDIAN_SAMPLES)
+		medianIndex = 0;
+
+	// Insertion sort of a copy (few values); the middle element is the median
+	int32_t sorted[SPEED_MEDIAN_SAMPLES];
+	for (uint8_t index = 0; index < SPEED_MEDIAN_SAMPLES; index++)
+	{
+		int32_t value = medianRing[index];
+		uint8_t position = index;
+		// Shift larger values one place up until the insert position is free
+		while (position > 0U && sorted[position - 1U] > value)
+		{
+			sorted[position] = sorted[position - 1U];
+			position--;
+		}
+		sorted[position] = value;
+	}
+	return sorted[SPEED_MEDIAN_SAMPLES / 2U];
+}
+
 /* Edge timing (A/B encoder, low speed). Written in the EXTI ISR, read in the
  * TIM4 ISR; both run at priority 0 and never preempt each other. */
 #define EDGE_EXTI_MASK (1UL << EDGE_EXTI_LINE)
@@ -142,6 +172,11 @@ void initMotorRPM(as5047p_handle_t *encoderhandle, int timing, Motordata *motord
 		motorData->_displacement = 0;
 		motorData->_rpm = 0;
 		motorData->encoder = NULL;
+
+		// Median filter: start from standstill
+		for (uint8_t index = 0; index < SPEED_MEDIAN_SAMPLES; index++)
+			medianRing[index] = 0;
+		medianIndex = 0;
 
 		// Interrupt period [s] = timer ticks / 72 MHz
 		motorData->updatePeriod = (float)timing / (float)SystemCoreClock;
@@ -272,7 +307,7 @@ void updateISR(void)
 		// distance [rev] += counts / counts-per-revolution
 		motorData->_displacement += (float)countChange * (float)(1.0 / ENCODERPULSES);
 		// rpm = revolutions per interrupt period * 60 s / period [s]
-		motorData->_rpm = ((float)countChange / (float)ENCODERPULSES * SECONDS_PER_MINUTE) / motorData->updatePeriod;
+		motorData->_rpm = medianSpeed((int32_t)(((float)countChange / (float)ENCODERPULSES * SECONDS_PER_MINUTE) / motorData->updatePeriod));
 	}
 }
 //_________________________________________________________________________________________________________
@@ -345,7 +380,7 @@ void updateAngleISR(void)
 		// Ignore changes below 0.5 deg (noise / standstill)
 		if (angleChange < ANGLE_NOISE_DEG && angleChange > -ANGLE_NOISE_DEG)
 			angleChange = 0;
-		motorData->_rpm = (angleChange * TURNS_PER_DEGREE * SECONDS_PER_MINUTE) / motorData->updatePeriod;
+		motorData->_rpm = medianSpeed((int32_t)((angleChange * TURNS_PER_DEGREE * SECONDS_PER_MINUTE) / motorData->updatePeriod));
 
 		motorData->_displacement += angleChange * TURNS_PER_DEGREE; // angles as fraction of revolution
 		motorData->lastAngle = motorData->currentAngle;
@@ -403,19 +438,16 @@ void updateEncoderISR(void)
 		else if (_edgeMode && windowMagnitude > EDGE_MODE_EXIT_RPM)
 			setEdgeMode(false);
 
+		int32_t rawRpm = windowRpm;
 		if (_edgeMode)
 		{
 			// Magnitude from the edge times, sign from the TIM1 counting direction
-			int32_t edgeRpm = (int32_t)edgeSpeed();
+			rawRpm = (int32_t)edgeSpeed();
 			if (TIM1->CR1 & TIM_CR1_DIR)
-				motorData->_rpm = -edgeRpm; // counting down
-			else
-				motorData->_rpm = edgeRpm;
+				rawRpm = -rawRpm; // counting down
 		}
-		else
-		{
-			motorData->_rpm = windowRpm;
-		}
+		// Median of the last samples removes single spikes (e.g. edge jitter at standstill)
+		motorData->_rpm = medianSpeed(rawRpm);
 		motorData->_displacement = (float)counter * (1.0f / ENCODERPULSES);
 	}
 }

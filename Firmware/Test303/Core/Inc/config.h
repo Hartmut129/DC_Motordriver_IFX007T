@@ -46,6 +46,9 @@
 #define SPEED_COUNTS_MIN        50U    ///< Below this count per window the window is lengthened.
 #define SPEED_COUNTS_MAX        1500U  ///< Above this count per window the window is shortened.
 #define SPEED_RING_SIZE         32U    ///< Count history length (power of 2); window max = SPEED_RING_SIZE-1 ticks.
+/// Median filter of the speed over the last N update ticks (odd, 1 = off);
+/// removes single spikes, delay (N-1)/2 ticks.
+#define SPEED_MEDIAN_SAMPLES    5U
 #define SPEED_PID_PERIOD_MIN_MS 40U    ///< Shortest (nominal) PID period [ms].
 /// Longest PID period [ms] (window max = half of it). 40 ms = no extension:
 /// with the inner current loop the speed loop has to stay fast at low speed to
@@ -59,7 +62,44 @@
 #define EDGE_MODE_EXIT_RPM    600      ///< Above this window speed [rpm] use window counting.
 
 /* ===========================================================================
- * Speed controller (outer loop, main.cpp)
+ * Position controller (outermost loop, position_control.cpp)
+ * ======================================================================== */
+
+/// Direction of the encoder relative to the motor: +1 if a positive speed/pwm
+/// command makes the encoder count up (rpm and dist > 0), -1 if it counts down
+/// (motor leads or encoder swapped). Only position control depends on it.
+/// Check: "pwm:5000;rpm:0;" -> sign of rpm. Test setup board 3: -1.
+#define MOTOR_ENCODER_POLARITY (-1)
+
+#define POSITION_KP_DEFAULT 600.0f     ///< Proportional gain [rpm per revolution] (USB "pkp").
+#define POSITION_KI_DEFAULT 0.0f       ///< Integral gain [rpm per revolution*s] (USB "pki").
+#define POSITION_KD_DEFAULT 0.0f       ///< Derivative gain [rpm*s per revolution] (USB "pkd").
+#define POSITION_MAX_RPM_DEFAULT 3000.0f ///< Maximum speed [rpm], also integrator limit (USB "vmax").
+#define POSITION_SPEED_LIMIT_RPM 8000.0f ///< Highest allowed vmax [rpm].
+#define POSITION_ACCEL_DEFAULT 3000.0f ///< Acceleration ramp [rpm/s] (USB "acc").
+#define POSITION_DECEL_DEFAULT 3000.0f ///< Deceleration ramp and braking distance [rpm/s] (USB "dec").
+/// Target reached (motor stopped and braked) inside +-this distance or when
+/// passed [revolutions] (20 counts).
+#define POSITION_TOLERANCE_REV 0.01f
+#define POSITION_RELEASE_FACTOR 2.0f   ///< Control resumes beyond this multiple of the tolerance.
+/// Approach mode: minimum speed towards the target [rpm]; 0 = off (USB "pmin").
+/// For tuning with load.
+#define POSITION_APPROACH_RPM_DEFAULT 0.0f
+/// Brake trigger point: the motor is stopped when the remaining distance is
+/// within tolerance + lead distance * measured speed / reference speed;
+/// compensates the slide after braking. Lead distance [rev] at the reference
+/// speed (USB "blead"); 0 = stop at the target.
+#define POSITION_BRAKE_LEAD_REV_DEFAULT 0.0f
+#define POSITION_BRAKE_LEAD_REFERENCE_RPM 1000.0f ///< Speed [rpm] at which the lead distance applies.
+/// After a stop while moving (the motor slides on), control resumes beyond
+/// this distance [revolutions].
+#define POSITION_PASSED_RELEASE_REV 0.1f
+/// Reaction time of the speed loop [s] counted into the braking distance: braking
+/// starts this much earlier, so the lagging motor speed does not overshoot.
+#define POSITION_BRAKING_LAG_S 0.2f
+
+/* ===========================================================================
+ * Speed controller (middle loop, main.cpp)
  * ======================================================================== */
 
 #define SPEED_KP_DEFAULT 2.0f          ///< Proportional gain [mA/rpm] (USB "kp").

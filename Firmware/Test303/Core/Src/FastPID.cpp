@@ -268,6 +268,25 @@ bool FastPID::configure(float propGain, float integralGain, float derivGain, flo
  * @return Controller output, saturated to the configured range.
  */
 float FastPID::stepf(float setpoint, float feedback) {
+  return stepWindow(setpoint, feedback, outputMin, outputMax, false);
+}
+
+/**
+ * @brief Execute one PID step with an additional output window (see FastPID.hpp).
+ */
+float FastPID::stepfLimited(float setpoint, float feedback, float lower, float upper) {
+  return stepWindow(setpoint, feedback, lower, upper, true);
+}
+
+/**
+ * @brief Common PID step of stepf() and stepfLimited().
+ *
+ * @param lower    Lower output limit of this step (only with windowed = true).
+ * @param upper    Upper output limit of this step (only with windowed = true).
+ * @param windowed Apply the window and conditional integration at the window
+ *                 and output range limits.
+ */
+float FastPID::stepWindow(float setpoint, float feedback, float lower, float upper, bool windowed) {
   const float error = setpoint - feedback;
 
   // P
@@ -295,6 +314,7 @@ float FastPID::stepf(float setpoint, float feedback) {
     errorFiltered = fmac(errorFiltered, alpha, error - errorFiltered);  // keep filter tracking for kd changes
   }
 
+  const float unlimited = output;   // PID sum before any limit (for the windowed anti wind-up)
   output = clampf(output, outputMin, outputMax);
 
   // Rate limit: change by at most maxStep against the previous output
@@ -305,6 +325,14 @@ float FastPID::stepf(float setpoint, float feedback) {
     if ((output > limited && integrator > integratorBefore) || (output < limited && integrator < integratorBefore))
       integrator = integratorBefore;
     output = limited;
+  }
+
+  // Window of this step (within the output range); conditional integration
+  // against the PID sum, so the output range limit is covered as well
+  if (windowed) {
+    output = clampf(output, fmaxf(lower, outputMin), fminf(upper, outputMax));
+    if ((unlimited > output && integrator > integratorBefore) || (unlimited < output && integrator < integratorBefore))
+      integrator = integratorBefore;
   }
   lastOutput = output;
   return output;

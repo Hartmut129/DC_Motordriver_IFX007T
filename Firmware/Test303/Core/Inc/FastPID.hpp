@@ -101,11 +101,27 @@ public:
    * @return Controller output, saturated to the output range (not rounded).
    */
   float stepf(float setpoint, float feedback);
+  /**
+   * @brief Execute one controller step with an additional output window for
+   *        this step (e.g. acceleration ramp, braking distance).
+   *
+   * The output is limited to [lower, upper] within the output range. While the
+   * window or the output range holds the output back, the integrator does not
+   * integrate further in that direction (conditional integration), so it does
+   * not wind up during ramps or at the range limit.
+   * @return Controller output, limited to the window and the output range.
+   */
+  float stepfLimited(float setpoint, float feedback, float lower, float upper);
 
   /** @brief Return true if a configuration error occurred. */
   bool configError() const;
 
 private:
+  /**
+   * @brief Common controller step: PID, output range, rate limit and, with
+   *        windowed = true, the window [lower, upper] with conditional integration.
+   */
+  float stepWindow(float setpoint, float feedback, float lower, float upper, bool windowed);
   /** @brief Recompute the filter coefficient from cutoffHz and sampleRateHz. */
   void updateAlpha();
   /** @brief Recompute the maximum output change per step from rateLimit and sampleRateHz. */

@@ -39,6 +39,15 @@ static const char *const commandKeys[CMD_COUNT] = {
 	"setpoint", // CMD_SETPOINT
 	"ts",		// CMD_TS
 	"tp",		// CMD_TP
+	"pos",		// CMD_POS
+	"pkp",		// CMD_PKP
+	"pki",		// CMD_PKI
+	"pkd",		// CMD_PKD
+	"vmax",		// CMD_VMAX
+	"acc",		// CMD_ACC
+	"dec",		// CMD_DEC
+	"pmin",		// CMD_PMIN
+	"blead",	// CMD_BLEAD
 };
 
 /// Split key/value pairs of the last command string.

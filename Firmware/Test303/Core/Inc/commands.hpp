@@ -22,6 +22,15 @@
  *   ckp/cki  - gains of the inner current PI (duty counts per mA, per mA*s)
  *   imax     - current limit [A] of the speed control (0 .. 7 A)
  *   iff      - friction feed-forward current [A] at low speed (0 = off)
+ * Position control (see position_control.hpp):
+ *   pos      - target position [motor revolutions, frame of "dist"]; switches
+ *              to position control (speed or pwm switch back)
+ *   pkp/pki/pkd - position PID gains [rpm/rev, rpm/(rev*s), rpm*s/rev]
+ *   vmax     - maximum speed [rpm] of position control (integrator limit too)
+ *   acc/dec  - acceleration / deceleration ramp [rpm/s]
+ *   pmin     - approach speed [rpm]: minimum speed towards the target (0 = off)
+ *   blead    - brake lead distance [rev] at 1000 rpm: the motor is stopped this
+ *              far before the target, linear in the measured speed (0 = at the target)
  * Telemetry requests (see telemetry.h), value = rate [Hz]: 0 = one-shot,
  * > 0 = stream, < 0 = stop the stream:
  *   amp      - motor current [A]
@@ -68,6 +77,15 @@ enum CommandId : uint8_t
 	CMD_SETPOINT,
 	CMD_TS,
 	CMD_TP,
+	CMD_POS,
+	CMD_PKP,
+	CMD_PKI,
+	CMD_PKD,
+	CMD_VMAX,
+	CMD_ACC,
+	CMD_DEC,
+	CMD_PMIN,
+	CMD_BLEAD,
 	CMD_COUNT ///< Number of known commands (not a command).
 };
 

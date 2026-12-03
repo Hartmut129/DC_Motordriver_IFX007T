@@ -44,6 +44,7 @@
 #include "current_control.hpp"
 #include "servo.h"
 #include "telemetry.h"
+#include "position_control.hpp"
 #include <math.h>
 /* USER CODE END Includes */
 
@@ -117,6 +118,13 @@ uint32_t lastPollms = 0;   ///< Time stamp [ms] of the last executed command.
 
 /* ---- Command processing ---- */
 uint16_t forcedPwm = 0; ///< Open-loop PWM value set via "pwm" command; != 0 bypasses the PID.
+int8_t motorDirection = 0; ///< Selected motor channel: 1 = positive (TurnLeft), -1 = negative (TurnRight), 0 = none.
+
+/* ---- Position controller (outermost loop, position_control.cpp) ---- */
+bool positionMode = false; ///< Position control active ("pos"): the speed setpoint comes from the position loop.
+float positionPropGain = POSITION_KP_DEFAULT;  ///< Position PID proportional gain [rpm/rev] (USB "pkp").
+float positionIntGain = POSITION_KI_DEFAULT;   ///< Position PID integral gain [rpm/(rev*s)] (USB "pki").
+float positionDerivGain = POSITION_KD_DEFAULT; ///< Position PID derivative gain [rpm*s/rev] (USB "pkd").
 
 uint8_t usbInitError = 1; ///< 1 while the USB virtual COM port is not ready.
 
@@ -134,6 +142,10 @@ static float frictionFeedForward(int16_t speedSetpoint);
 static void updateSpeedPidRange(void);
 /// Apply the decoded USB commands to motor, controller, servo and telemetry.
 static void applyCommands(const CommandSet &commands);
+/// Select the motor channel: 1 = positive direction (TurnLeft), -1 = negative (TurnRight).
+static void setMotorDirection(int8_t direction);
+/// Set the speed setpoint [rpm, sign = direction]; changes the motor channel only on a sign change.
+static void setSpeedSetpoint(int16_t newSetpoint);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -193,6 +205,7 @@ int main(void)
 	pid.setOutputRateLimit(PID_OUTPUT_RATE_LIMIT); // ramp the current target, limits current peaks on steps
 	updateSpeedPidRange(); // speed PID output = current target -iff..7000 mA (+ feed-forward)
 	currentControlInit(currentPropGain, currentIntGain);						// inner current PI (10 kHz)
+	positionControlInit(positionPropGain, positionIntGain, positionDerivGain, speedPidRateHz); // outer position loop
 	currentControlSetLimit(CURRENT_LIMIT_MA);
 
 	// Initialise the USB virtual COM port. Up to USB_INIT_ATTEMPTS attempts; the LED toggles
@@ -341,7 +354,22 @@ int main(void)
 		if (pidtimer >= pidPeriodms)
 		{ // Pid scheduler using Systick
 			pidtimer = 0;
-			if (setpoint)
+			// Position control: the position loop sets the speed setpoint. It works in
+			// the encoder frame (positive = position increasing), the polarity maps it
+			// to the motor direction.
+			if (positionMode && !forcedPwm)
+				setSpeedSetpoint((int16_t)lroundf(positionControlStep(getRotations(), (float)getRpm()) * MOTOR_ENCODER_POLARITY));
+
+			if (setpoint && positionMode)
+			{
+				// Signed feedback: speed in the commanded direction, negative while the
+				// motor still turns the other way (overshoot, reversal)
+				int32_t commandedDirectionRpm = getRpm() * MOTOR_ENCODER_POLARITY;
+				if (setpoint < 0)
+					commandedDirectionRpm = -commandedDirectionRpm;
+				currentTargetmA = pid.step(abs(setpoint), (int16_t)commandedDirectionRpm);
+			}
+			else if (setpoint)
 				currentTargetmA = pid.step(abs(setpoint), (int16_t)abs(getRpm()));
 			else
 				currentTargetmA = 0;
@@ -357,6 +385,7 @@ int main(void)
 				pid.setCoefficients(speedPropGain, speedIntGain, speedDerivGain, speedPidRateHz);
 				for (uint32_t topic = TELEMETRY_TARGET; topic <= TELEMETRY_PERIOD; topic++)
 					telemetrySetSourceRate((TelemetryTopic)topic, speedPidRateHz);
+				positionControlSetRate(speedPidRateHz);
 			}
 			if (forcedPwm)
 			{
@@ -500,17 +529,9 @@ static void applyCommands(const CommandSet &commands)
 {
 	if (commands.has(CMD_SPEED))
 	{
-		float speed = commands.get(CMD_SPEED);
-		// Sign selects the direction, 0 keeps the current direction. The current
-		// loop is paused so it cannot write the old channel during the change;
-		// the next speed PID cycle enables it again.
-		if (speed != 0)
-			currentControlEnable(false);
-		if (speed < 0)
-			motor.TurnRight();
-		else if (speed > 0)
-			motor.TurnLeft();
-		setpoint = (int16_t)speed;
+		// Speed control; the sign selects the direction, 0 keeps the current direction
+		positionMode = false;
+		setSpeedSetpoint((int16_t)commands.get(CMD_SPEED));
 	}
 	if (commands.has(CMD_STEERING))
 	{
@@ -535,6 +556,7 @@ static void applyCommands(const CommandSet &commands)
 			pid.clear();
 			setpoint = 0;
 			forcedPwm = 0;
+			positionMode = false;
 		}
 		else
 		{
@@ -561,13 +583,20 @@ static void applyCommands(const CommandSet &commands)
 	{
 		float pwm = commands.get(CMD_PWM);
 		// Magnitude = PWM compare value, sign = direction (open loop: current loop off)
-		currentControlEnable(false);
+		positionMode = false;
 		forcedPwm = (uint16_t)fabsf(pwm);
 		motor.Enable();
+		currentControlEnable(false);
+		// Select the channel only on a direction change: selecting sets both
+		// channels to 0 (both low sides on), which brakes the running motor hard
+		// (short-circuit current) until the next duty is written
+		int8_t direction = 1;
 		if (pwm < 0)
-			motor.TurnRight();
-		else
-			motor.TurnLeft();
+			direction = -1;
+		if (direction != motorDirection)
+			setMotorDirection(direction);
+		// New duty immediately, not only in the next speed PID cycle (up to 40 ms)
+		motor.Update(forcedPwm);
 	}
 	if (commands.has(CMD_DEBUG))
 	{
@@ -612,12 +641,85 @@ static void applyCommands(const CommandSet &commands)
 		frictionFfmA = feedForwardmA;
 		updateSpeedPidRange();
 	}
+	// Position PID gains: update only the received ones, then reload all at once
+	if (commands.has(CMD_PKP) || commands.has(CMD_PKI) || commands.has(CMD_PKD))
+	{
+		if (commands.has(CMD_PKP))
+			positionPropGain = commands.get(CMD_PKP);
+		if (commands.has(CMD_PKI))
+			positionIntGain = commands.get(CMD_PKI);
+		if (commands.has(CMD_PKD))
+			positionDerivGain = commands.get(CMD_PKD);
+		positionControlSetGains(positionPropGain, positionIntGain, positionDerivGain);
+	}
+	if (commands.has(CMD_VMAX))
+		positionControlSetMaxSpeed(commands.get(CMD_VMAX));
+	if (commands.has(CMD_PMIN))
+		positionControlSetApproachSpeed(commands.get(CMD_PMIN));
+	if (commands.has(CMD_BLEAD))
+		positionControlSetBrakeLead(commands.get(CMD_BLEAD));
+	if (commands.has(CMD_ACC) || commands.has(CMD_DEC))
+	{
+		// Ramps: a value of 0 is ignored, so only the received ramp changes
+		float accelerationRpmPerS = 0.0f;
+		float decelerationRpmPerS = 0.0f;
+		if (commands.has(CMD_ACC))
+			accelerationRpmPerS = commands.get(CMD_ACC);
+		if (commands.has(CMD_DEC))
+			decelerationRpmPerS = commands.get(CMD_DEC);
+		positionControlSetRamps(accelerationRpmPerS, decelerationRpmPerS);
+	}
+	// Target position: switches to position control, the ramp starts at the
+	// current speed (encoder frame)
+	if (commands.has(CMD_POS))
+	{
+		if (!positionMode)
+		{
+			positionControlReset((float)getRpm());
+			forcedPwm = 0;
+			positionMode = true;
+		}
+		positionControlSetTarget(commands.get(CMD_POS));
+	}
 	// Telemetry requests: value = rate [Hz], 0 = one-shot, < 0 = stop (telemetry.h)
 	for (uint32_t topic = 0; topic < TELEMETRY_TOPIC_COUNT; topic++)
 	{
 		if (commands.has(telemetryCommands[topic]))
 			telemetryRequest((TelemetryTopic)topic, commands.get(telemetryCommands[topic]));
 	}
+}
+
+
+/**
+ * @brief Select the motor channel for a direction.
+ *
+ * The current loop is paused so it cannot write the old channel during the
+ * change; the next speed PID cycle enables it again.
+ *
+ * @param direction 1 = positive (TurnLeft), -1 = negative (TurnRight).
+ */
+static void setMotorDirection(int8_t direction)
+{
+	currentControlEnable(false);
+	if (direction < 0)
+		motor.TurnRight();
+	else
+		motor.TurnLeft();
+	motorDirection = direction;
+}
+
+/**
+ * @brief Set the speed setpoint; switches the motor channel only when the
+ *        sign changes (0 keeps the current channel).
+ * @param newSetpoint Speed setpoint [rpm], sign = direction.
+ */
+static void setSpeedSetpoint(int16_t newSetpoint)
+{
+	if (newSetpoint < 0 && motorDirection != -1)
+		setMotorDirection(-1);
+	else if (newSetpoint > 0 && motorDirection != 1)
+		setMotorDirection(1);
+	setpoint = newSetpoint;
 }
 
 /* USER CODE END 4 */
