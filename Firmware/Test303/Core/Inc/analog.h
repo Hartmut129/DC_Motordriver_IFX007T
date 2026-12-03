@@ -35,32 +35,12 @@ extern "C" {
 /* ---------------------------------------------------------------------------
  * Hardware scaling constants
  * ------------------------------------------------------------------------- */
-/* Motor current sense path (schematic):
- *   R1 shunt (4-wire) carries the motor current during the PWM on-phase.
- *   IC3 (MCP6006) differential amplifier, symmetric for both inputs:
- *     input resistors R4 / R5, feedback / reference R6+R7 / R37+R40 (2 x 100k each)
- *   U_adc = I_motor * RSHUNT * GAIN  ->  I_motor = U_adc / (RSHUNT * GAIN)
- */
-#define CURR_R1 0.005f            ///< Current shunt [Ohm] (R1).
-#define CURR_R_INPUT 10000.0f     ///< Amplifier input resistor [Ohm] (R4, R5).
-#define CURR_R_FEEDBACK 200000.0f ///< Amplifier feedback/reference resistor [Ohm] (R6+R7, R37+R40: 2 x 100k).
-
+/* Component values of the current and battery sense paths: see config.h */
+/* Motor current: I_motor = U_adc / (RSHUNT * GAIN) */
 #define RSHUNT CURR_R1                          ///< Current shunt resistance [Ohm].
 #define GAIN (CURR_R_FEEDBACK / CURR_R_INPUT)   ///< Gain of the differential amplifier (= 20).
 
-/* Battery voltage sense path (schematic):
- *   +BATT -- R14 -- R15 --+-- R16 -- GND        divider, filtered by C18, clamped by D3
- *                         |
- *                         +-- IC6 (MCP6006) +IN   non-inverting amplifier,
- *                             OUT -> Batt_Sense   feedback R17 (OUT -> -IN), R18 (-IN -> GND)
- *   U_adc = U_batt / R_DIVIDER * BATTGAIN  ->  U_batt = U_adc * R_DIVIDER / BATTGAIN
- */
-#define BATT_R14 10000.0f   ///< Divider upper resistor 1 [Ohm] (R14).
-#define BATT_R15 10000.0f   ///< Divider upper resistor 2 [Ohm] (R15).
-#define BATT_R16 1000.0f    ///< Divider lower resistor [Ohm] (R16).
-#define BATT_R17 100000.0f  ///< Op-amp feedback resistor OUT -> -IN [Ohm] (R17).
-#define BATT_R18 100000.0f  ///< Op-amp resistor -IN -> GND [Ohm] (R18).
-
+/* Battery voltage: U_batt = U_adc * R_DIVIDER / BATTGAIN */
 /// Divider ratio U_batt / U_divider = (R14 + R15 + R16) / R16 (= 21).
 #define R_DIVIDER ((BATT_R14 + BATT_R15 + BATT_R16) / BATT_R16)
 /// Gain of the non-inverting op-amp stage = 1 + R17 / R18 (= 2).
@@ -81,22 +61,13 @@ extern "C" {
 
 /// Current samples per PWM period (regular ranks, 2 x 1.1 us at the current peak).
 #define CURRENT_SAMPLES_PER_PERIOD 2U
-/// ADC trigger (TIM3 CCR1) position relative to the commanded end of the motor
-/// pulse [timer ticks, 72 MHz]; positive = before, negative = after the end.
-/// The shunt current rises nearly linearly from ~0 during the real on-phase
-/// (inductive ramp, the driver switches on 3..4 us late) and the measured
-/// signal peaks ~1.4 us after the commanded end (driver switch-off delay),
-/// for every duty cycle (measured: maxima at -91..-117 ticks for pwm 4000..8000).
-/// -100 ticks samples this peak, so the current loop regulates the peak motor
-/// current of each PWM period (peak current mode).
-#define ADC_TRIGGER_LEAD_TICKS (-100)
+/* ADC trigger position ADC_TRIGGER_LEAD_TICKS: see config.h */
 /// Smallest trigger compare value: right after the counter minimum, so there is
 /// a trigger edge (current loop, battery measurement) even at duty 0.
 #define ADC_TRIGGER_MIN_TICKS 1U
 /// Number of injected conversions: battery voltage (rank 1) and VREFINT (rank 2).
 #define ANALOG_INJECTED_CHANNELS 2U
-/// PWM periods between two battery/VREFINT conversions (10 at 10 kHz = 1 ms).
-#define ANALOG_INJECTED_PERIODS 10U
+/* Battery/VREFINT interval ANALOG_INJECTED_PERIODS: see config.h */
 
 /**
  * @brief Calibrate and start ADC1 (regular group with DMA, injected interrupt).

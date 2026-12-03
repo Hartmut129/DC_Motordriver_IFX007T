@@ -17,15 +17,12 @@
 #define INC_CURRENT_CONTROL_HPP_
 
 #include <stdbool.h>
+#include "config.h" // CURRENT_LOOP_HZ, CURRENT_LIMIT_MA
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/// Current loop rate = PWM frequency: 72 MHz / (2 * ARR 3600), centre-aligned TIM3.
-#define CURRENT_LOOP_HZ 10000.0f
-/// Upper limit of the current target [mA] (also the default of the "imax" command).
-#define CURRENT_LIMIT_MA 7000.0f
 
 /**
  * @brief Configure the current PI (output = duty 0..32767 for BTS7960::Update()).

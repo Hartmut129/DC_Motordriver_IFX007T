@@ -25,10 +25,6 @@ Motordata *motorData = NULL;
 #define ENCODER_COUNTER_MASK 0xFFFFU            ///< TIM1 is a 16 bit counter.
 #define ENCODER_COUNTER_RANGE 0x10000           ///< Number of TIM1 counter values (2^16).
 #define ENCODER_COUNTER_HALF (ENCODER_COUNTER_RANGE / 2) ///< Larger changes per tick are counter overflows.
-#define AS5047P_NOISE_COUNTS 5                  ///< AS5047P count changes up to this value are treated as noise.
-#define AS5047P_SETTINGS1 0b00100101U           ///< AS5047P SETTINGS1 register value (see datasheet).
-#define AS5047P_SETTINGS2 0b00000000U           ///< AS5047P SETTINGS2 register value (see datasheet).
-#define ANGLE_NOISE_DEG 0.5f                    ///< Angle changes below this value are treated as noise [deg].
 #define EXTI_LINES_PER_EXTICR 4U                ///< SYSCFG_EXTICRx registers hold 4 EXTI lines each.
 
 /* Sliding speed window (A/B encoder). Written in the TIM4 ISR and, with the
@@ -161,7 +157,7 @@ void initMotorRPM(as5047p_handle_t *encoderhandle, int timing, Motordata *motord
 		{
 			motorData->encoder = encoderhandle;
 			// SETTINGS1 = 0b00100101, SETTINGS2 = 0 (see AS5047P datasheet)
-			as5047p_config(motorData->encoder, AS5047P_SETTINGS1, AS5047P_SETTINGS2);
+			as5047p_config(motorData->encoder, AS5047P_SETTINGS1_VALUE, AS5047P_SETTINGS2_VALUE);
 			// Read the start position as reference for the first delta calculation
 			as5047p_get_angle(motorData->encoder, without_daec, &startAngle);
 			as5047p_get_position(motorData->encoder, without_daec, &startPosition);

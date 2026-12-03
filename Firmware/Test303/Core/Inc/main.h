@@ -43,7 +43,7 @@ extern "C" {
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "config.h" // hardware selection and tunable settings
 /* USER CODE END Includes */
 
 /* Exported types ------------------------------------------------------------*/
@@ -109,11 +109,7 @@ void Error_Handler(void);
 
 /* USER CODE BEGIN Private defines */
 
-/* Encoder selection - define exactly one:
- *  ENCODER_AB     : incremental A/B encoder on TIM1 (encoder mode)
- *  ENCODER_AS5047 : AS5047P absolute magnetic encoder on SPI1 */
-#define ENCODER_AB
-//#define ENCODER_AS5047
+/* Encoder selection: see config.h */
 
 /* USER CODE END Private defines */
 

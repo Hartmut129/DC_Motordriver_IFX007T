@@ -12,9 +12,6 @@
 
 /// Output width of the current PI: unsigned 16 bit -> duty 0..32767 (BTS7960::Update input range).
 #define CURRENT_DUTY_BITS 16
-/// With target 0, readings below this value are raised to it so the duty always
-/// decays to 0 (with cki 500: about 50000 duty counts/s = full duty in 0.65 s) [mA].
-#define CURRENT_ZERO_DECAY_MA 100.0f
 
 extern BTS7960 motor; ///< Motor driver (main.cpp).
 

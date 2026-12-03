@@ -12,14 +12,13 @@
 #define INC_SERVO_H_
 
 #include <stdint.h>
+#include "config.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SERVONEUTRAL 4909   ///< Compare value for the servo centre position.
-#define SERVOPOSSPAN 1636   ///< Compare value offset for full positive deflection (+1.0).
-#define SERVONEGSPAN 1636   ///< Compare value offset for full negative deflection (-1.0).
+/* Servo compare values SERVONEUTRAL, SERVOPOSSPAN, SERVONEGSPAN: see config.h */
 #define SERVO_INPUT_MAX 1.0f ///< Full deflection of the steering command (range -max .. +max).
 
 /**

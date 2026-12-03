@@ -30,12 +30,7 @@ extern "C" {
 
 #define DEGREES_PER_TURN 360.0f                    ///< Angle of one revolution [deg].
 #define TURNS_PER_DEGREE (1.0f / DEGREES_PER_TURN)  ///< Converts degrees to revolutions.
-#ifdef ENCODER_AS5047
-#define ENCODERPULSES  (uint32_t)16384 ///< AS5047P resolution: 14 bit = 16384 counts per revolution.
-#endif
-#ifdef ENCODER_AB
-#define ENCODERPULSES  (float)2000.0f  ///< Counts per revolution of the A/B encoder (TIM1 encoder mode TI1 = 2x counting).
-#endif
+/* ENCODERPULSES (counts per revolution): see config.h */
 
 
 
@@ -94,15 +89,8 @@ extern "C" {
  *  - control inactive (setpoint 0): back to nominal (1 tick, shortest period),
  *    so the next start always begins with fast sampling
  * ------------------------------------------------------------------------- */
-#define SPEED_COUNTS_MIN        50U   ///< Below this count per window the window is lengthened.
-#define SPEED_COUNTS_MAX        1500U ///< Above this count per window the window is shortened.
-#define SPEED_RING_SIZE         32U   ///< Count history length (power of 2); window max = SPEED_RING_SIZE-1 ticks.
-#define SPEED_PID_PERIOD_MIN_MS 40U   ///< Shortest (nominal) PID period [ms].
-/// Longest PID period [ms] (window max = half of it). 40 ms = no extension:
-/// with the inner current loop the speed loop has to stay fast at low speed to
-/// catch stick-slip (at 100 rpm a 20 ms window still holds ~65 encoder counts).
-#define SPEED_PID_PERIOD_MAX_MS 40U
-#define SPEED_PID_WINDOW_RATIO  3U    ///< PID period is shortened when it exceeds this multiple of the window.
+/* Settings (SPEED_COUNTS_MIN/MAX, SPEED_RING_SIZE, SPEED_PID_PERIOD_MIN/MAX_MS,
+ * SPEED_PID_WINDOW_RATIO): see config.h */
 
 /* ---------------------------------------------------------------------------
  * Edge timing at low speed (A/B encoder)
@@ -116,10 +104,7 @@ extern "C" {
  * the motor slows down). No edge for EDGE_TIMEOUT_MS -> speed 0.
  * Above EDGE_MODE_EXIT_RPM the EXTI interrupt is switched off (edge rate).
  * ------------------------------------------------------------------------- */
-#define EDGE_TIMEOUT_MS       250U  ///< No encoder edge for this time -> speed 0.
-#define EDGE_MODE_ENTER_RPM   400   ///< Below this window speed [rpm] use edge timing.
-#define EDGE_MODE_EXIT_RPM    600   ///< Above this window speed [rpm] use window counting.
-#define EDGE_EXTI_LINE        8U    ///< EXTI line of encoder A (PA8).
+/* Settings (EDGE_TIMEOUT_MS, EDGE_MODE_ENTER/EXIT_RPM, EDGE_EXTI_LINE): see config.h */
 
 	/**
 	 * @brief Encoder A edge interrupt work (time stamp). Called from EXTI9_5_IRQHandler().

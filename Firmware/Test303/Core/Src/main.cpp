@@ -56,27 +56,9 @@
 /* USER CODE BEGIN PD */
 #define MILLISECONDS_PER_SECOND_F 1000.0f
 #define MILLIAMPERE_PER_AMPERE_F 1000.0f
-/// Maximum change of the speed PID output (= current target) per second [mA/s]
-/// (0 -> 7 A in 0.35 s).
-#define PID_OUTPUT_RATE_LIMIT 20000.0f
-/// Default friction feed-forward current [mA], added to the current target at low speed.
-#define FRICTION_FF_DEFAULT_MA 300.0f
-/// Speed setpoint [rpm] at which the friction feed-forward has faded out to 0.
-#define FRICTION_FF_FADE_RPM 600.0f
-
-#define RX_BUFFER_SIZE 100U          ///< Size of the USB command buffer [bytes].
-#define SPEED_KP_DEFAULT 2.0f        ///< Speed PID proportional gain [mA/rpm].
-#define SPEED_KI_DEFAULT 10.0f       ///< Speed PID integral gain [mA/(rpm*s)].
-#define SPEED_KD_DEFAULT 0.0f        ///< Speed PID derivative gain [mA*s/rpm].
-#define DERIV_CUTOFF_DEFAULT_HZ 5.0f ///< Cutoff of the low pass in the speed PID derivative path [Hz].
-#define PID_INITIAL_OUTPUT_BITS 14   ///< Initial speed PID output width; replaced by the current range at startup.
-#define CURRENT_KP_DEFAULT 0.5f      ///< Current PI proportional gain [duty counts per mA].
-#define CURRENT_KI_DEFAULT 500.0f    ///< Current PI integral gain [duty counts per mA*s].
-#define USB_INIT_ATTEMPTS 5          ///< Attempts to start the USB virtual COM port.
-#define USB_INIT_RETRY_DELAY_MS 750U ///< Wait time after every USB start attempt [ms].
-#define COMMAND_POLL_PERIOD_MS 75U   ///< Interval of the USB command polling [ms].
-#define TELEMETRY_DEBUG_RATE_HZ 20.0f ///< Rate of all telemetry streams after debug:1 [Hz].
-#define HOST_KEEPALIVE_MS 1000       ///< Motor keeps running this long after the last command [ms].
+/// Initial speed PID output width; replaced by the current range at startup.
+#define PID_INITIAL_OUTPUT_BITS 14
+/* Settings (gains, limits, USB timing, ...): see config.h */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -137,189 +119,25 @@ uint32_t lastPollms = 0;   ///< Time stamp [ms] of the last executed command.
 uint16_t forcedPwm = 0; ///< Open-loop PWM value set via "pwm" command; != 0 bypasses the PID.
 
 uint8_t usbInitError = 1; ///< 1 while the USB virtual COM port is not ready.
+
+/// USB command of every telemetry topic, in TelemetryTopic order.
+static const CommandId telemetryCommands[TELEMETRY_TOPIC_COUNT] = {
+	CMD_AMP, CMD_VOLT, CMD_RPM, CMD_DIST, CMD_Y, CMD_SETPOINT, CMD_TS, CMD_TP};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-
+/// Friction feed-forward current [mA] for a speed setpoint [rpm].
+static float frictionFeedForward(int16_t speedSetpoint);
+/// Set the speed PID output range to -feed-forward .. current limit [mA].
+static void updateSpeedPidRange(void);
+/// Apply the decoded USB commands to motor, controller, servo and telemetry.
+static void applyCommands(const CommandSet &commands);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
-/// USB command of every telemetry topic, in TelemetryTopic order.
-static const CommandId telemetryCommands[TELEMETRY_TOPIC_COUNT] = {
-	CMD_AMP, CMD_VOLT, CMD_RPM, CMD_DIST, CMD_Y, CMD_SETPOINT, CMD_TS, CMD_TP};
-
-/**
- * @brief Friction feed-forward current for a speed setpoint.
- *
- * Static friction keeps the motor from turning steadily at low speed, the
- * slow speed PID cannot build up the breakaway current in time. A fixed
- * current is added to the current target: full at 0 rpm, fading out linearly
- * to 0 at FRICTION_FF_FADE_RPM (above that the integral part covers friction).
- *
- * @param speedSetpoint Speed setpoint [rpm], sign = direction (0 = no feed-forward).
- * @return Feed-forward current [mA].
- */
-static float frictionFeedForward(int16_t speedSetpoint)
-{
-	if (speedSetpoint == 0)
-		return 0.0f;
-	float speed = fabsf((float)speedSetpoint);
-	if (speed >= FRICTION_FF_FADE_RPM)
-		return 0.0f;
-	// Linear fade: 1 at 0 rpm, 0 at FRICTION_FF_FADE_RPM
-	return frictionFfmA * (1.0f - speed / FRICTION_FF_FADE_RPM);
-}
-
-/**
- * @brief Set the speed PID output range to -feed-forward .. current limit [mA].
- *
- * The negative part lets the speed PID cancel the friction feed-forward when
- * the motor would run too fast with it (the current loop cannot brake); the
- * sum PID output + feed-forward is clamped to >= 0 by the current loop.
- */
-static void updateSpeedPidRange(void)
-{
-	int16_t minimummA = -(int16_t)frictionFfmA;
-	int16_t maximummA = (int16_t)(currentLimitA * MILLIAMPERE_PER_AMPERE_F);
-	if (maximummA <= minimummA)
-		maximummA = minimummA + 1; // FastPID needs min < max
-	pid.setOutputRange(minimummA, maximummA);
-}
-
-/**
- * @brief Apply the decoded USB commands to motor, controller and servo.
- *
- * The commands are applied in this fixed order (independent of their order
- * in the received string): speed, steering, active, brake, PID gains,
- * derivative filter, pwm, debug, current PI gains, current limit, friction feed-forward.
- */
-static void applyCommands(const CommandSet &commands)
-{
-	if (commands.has(CMD_SPEED))
-	{
-		float speed = commands.get(CMD_SPEED);
-		// Sign selects the direction, 0 keeps the current direction. The current
-		// loop is paused so it cannot write the old channel during the change;
-		// the next speed PID cycle enables it again.
-		if (speed != 0)
-			currentControlEnable(false);
-		if (speed < 0)
-			motor.TurnRight();
-		else if (speed > 0)
-			motor.TurnLeft();
-		setpoint = (int16_t)speed;
-	}
-	if (commands.has(CMD_STEERING))
-	{
-		TIM8->CCR1 = servoScale(commands.get(CMD_STEERING));
-	}
-	if (commands.has(CMD_ACTIVE))
-	{
-		if (commands.isOn(CMD_ACTIVE))
-			motor.Enable();
-		else
-			motor.Disable();
-	}
-	if (commands.has(CMD_BRAKE))
-	{
-		if (commands.isOn(CMD_BRAKE))
-		{
-			// Stop the motor and clear the integrator so it restarts without wind-up.
-			// Setpoint and forced PWM are cleared too, otherwise the next PID cycle
-			// would drive again; the motor stays braked until a new speed/pwm command.
-			currentControlEnable(false);
-			motor.Stop();
-			pid.clear();
-			setpoint = 0;
-			forcedPwm = 0;
-		}
-		else
-		{
-			motor.Enable();
-		}
-	}
-	// PID gains: update only the received ones, then reload all at once
-	if (commands.has(CMD_KP) || commands.has(CMD_KI) || commands.has(CMD_KD))
-	{
-		if (commands.has(CMD_KP))
-			speedPropGain = commands.get(CMD_KP);
-		if (commands.has(CMD_KI))
-			speedIntGain = commands.get(CMD_KI);
-		if (commands.has(CMD_KD))
-			speedDerivGain = commands.get(CMD_KD);
-		pid.setCoefficients(speedPropGain, speedIntGain, speedDerivGain, speedPidRateHz);
-	}
-	if (commands.has(CMD_KDF))
-	{
-		derivCutoffHz = commands.get(CMD_KDF);
-		pid.setDerivativeFilter(derivCutoffHz);
-	}
-	if (commands.has(CMD_PWM))
-	{
-		float pwm = commands.get(CMD_PWM);
-		// Magnitude = PWM compare value, sign = direction (open loop: current loop off)
-		currentControlEnable(false);
-		forcedPwm = (uint16_t)fabsf(pwm);
-		motor.Enable();
-		if (pwm < 0)
-			motor.TurnRight();
-		else
-			motor.TurnLeft();
-	}
-	if (commands.has(CMD_DEBUG))
-	{
-		// Switching debug on starts all telemetry streams, switching it off stops
-		// them; repeated debug:1 (keep-alive) does not reset changed rates
-		bool debugRequested = commands.isOn(CMD_DEBUG);
-		if (debugRequested && !debug)
-			telemetryRequestAll(TELEMETRY_DEBUG_RATE_HZ);
-		else if (!debugRequested && debug)
-			telemetryRequestAll(TELEMETRY_STOP);
-		debug = debugRequested;
-	}
-	// Current PI gains: update only the received ones, then reload both
-	if (commands.has(CMD_CKP) || commands.has(CMD_CKI))
-	{
-		if (commands.has(CMD_CKP))
-			currentPropGain = commands.get(CMD_CKP);
-		if (commands.has(CMD_CKI))
-			currentIntGain = commands.get(CMD_CKI);
-		currentControlSetGains(currentPropGain, currentIntGain);
-	}
-	if (commands.has(CMD_IMAX))
-	{
-		// Current limit [A]: limits the current loop and the speed PID output
-		float limitmA = commands.get(CMD_IMAX) * MILLIAMPERE_PER_AMPERE_F;
-		if (limitmA > CURRENT_LIMIT_MA)
-			limitmA = CURRENT_LIMIT_MA;
-		else if (!(limitmA > 0.0f)) // also catches NaN
-			limitmA = 0.0f;
-		currentLimitA = limitmA / MILLIAMPERE_PER_AMPERE_F;
-		currentControlSetLimit(limitmA);
-		updateSpeedPidRange();
-	}
-	if (commands.has(CMD_IFF))
-	{
-		// Friction feed-forward [A], 0 = off; the current loop clamps to the limit
-		float feedForwardmA = commands.get(CMD_IFF) * MILLIAMPERE_PER_AMPERE_F;
-		if (!(feedForwardmA > 0.0f)) // also catches NaN
-			feedForwardmA = 0.0f;
-		else if (feedForwardmA > CURRENT_LIMIT_MA)
-			feedForwardmA = CURRENT_LIMIT_MA;
-		frictionFfmA = feedForwardmA;
-		updateSpeedPidRange();
-	}
-	// Telemetry requests: value = rate [Hz], 0 = one-shot, < 0 = stop (telemetry.h)
-	for (uint32_t topic = 0; topic < TELEMETRY_TOPIC_COUNT; topic++)
-	{
-		if (commands.has(telemetryCommands[topic]))
-			telemetryRequest((TelemetryTopic)topic, commands.get(telemetryCommands[topic]));
-	}
-}
 
 /* USER CODE END 0 */
 
@@ -632,6 +450,175 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/**
+ * @brief Friction feed-forward current for a speed setpoint.
+ *
+ * Static friction keeps the motor from turning steadily at low speed, the
+ * slow speed PID cannot build up the breakaway current in time. A fixed
+ * current is added to the current target: full at 0 rpm, fading out linearly
+ * to 0 at FRICTION_FF_FADE_RPM (above that the integral part covers friction).
+ *
+ * @param speedSetpoint Speed setpoint [rpm], sign = direction (0 = no feed-forward).
+ * @return Feed-forward current [mA].
+ */
+static float frictionFeedForward(int16_t speedSetpoint)
+{
+	if (speedSetpoint == 0)
+		return 0.0f;
+	float speed = fabsf((float)speedSetpoint);
+	if (speed >= FRICTION_FF_FADE_RPM)
+		return 0.0f;
+	// Linear fade: 1 at 0 rpm, 0 at FRICTION_FF_FADE_RPM
+	return frictionFfmA * (1.0f - speed / FRICTION_FF_FADE_RPM);
+}
+
+/**
+ * @brief Set the speed PID output range to -feed-forward .. current limit [mA].
+ *
+ * The negative part lets the speed PID cancel the friction feed-forward when
+ * the motor would run too fast with it (the current loop cannot brake); the
+ * sum PID output + feed-forward is clamped to >= 0 by the current loop.
+ */
+static void updateSpeedPidRange(void)
+{
+	int16_t minimummA = -(int16_t)frictionFfmA;
+	int16_t maximummA = (int16_t)(currentLimitA * MILLIAMPERE_PER_AMPERE_F);
+	if (maximummA <= minimummA)
+		maximummA = minimummA + 1; // FastPID needs min < max
+	pid.setOutputRange(minimummA, maximummA);
+}
+
+/**
+ * @brief Apply the decoded USB commands to motor, controller and servo.
+ *
+ * The commands are applied in this fixed order (independent of their order
+ * in the received string): speed, steering, active, brake, PID gains,
+ * derivative filter, pwm, debug, current PI gains, current limit, friction feed-forward.
+ */
+static void applyCommands(const CommandSet &commands)
+{
+	if (commands.has(CMD_SPEED))
+	{
+		float speed = commands.get(CMD_SPEED);
+		// Sign selects the direction, 0 keeps the current direction. The current
+		// loop is paused so it cannot write the old channel during the change;
+		// the next speed PID cycle enables it again.
+		if (speed != 0)
+			currentControlEnable(false);
+		if (speed < 0)
+			motor.TurnRight();
+		else if (speed > 0)
+			motor.TurnLeft();
+		setpoint = (int16_t)speed;
+	}
+	if (commands.has(CMD_STEERING))
+	{
+		TIM8->CCR1 = servoScale(commands.get(CMD_STEERING));
+	}
+	if (commands.has(CMD_ACTIVE))
+	{
+		if (commands.isOn(CMD_ACTIVE))
+			motor.Enable();
+		else
+			motor.Disable();
+	}
+	if (commands.has(CMD_BRAKE))
+	{
+		if (commands.isOn(CMD_BRAKE))
+		{
+			// Stop the motor and clear the integrator so it restarts without wind-up.
+			// Setpoint and forced PWM are cleared too, otherwise the next PID cycle
+			// would drive again; the motor stays braked until a new speed/pwm command.
+			currentControlEnable(false);
+			motor.Stop();
+			pid.clear();
+			setpoint = 0;
+			forcedPwm = 0;
+		}
+		else
+		{
+			motor.Enable();
+		}
+	}
+	// PID gains: update only the received ones, then reload all at once
+	if (commands.has(CMD_KP) || commands.has(CMD_KI) || commands.has(CMD_KD))
+	{
+		if (commands.has(CMD_KP))
+			speedPropGain = commands.get(CMD_KP);
+		if (commands.has(CMD_KI))
+			speedIntGain = commands.get(CMD_KI);
+		if (commands.has(CMD_KD))
+			speedDerivGain = commands.get(CMD_KD);
+		pid.setCoefficients(speedPropGain, speedIntGain, speedDerivGain, speedPidRateHz);
+	}
+	if (commands.has(CMD_KDF))
+	{
+		derivCutoffHz = commands.get(CMD_KDF);
+		pid.setDerivativeFilter(derivCutoffHz);
+	}
+	if (commands.has(CMD_PWM))
+	{
+		float pwm = commands.get(CMD_PWM);
+		// Magnitude = PWM compare value, sign = direction (open loop: current loop off)
+		currentControlEnable(false);
+		forcedPwm = (uint16_t)fabsf(pwm);
+		motor.Enable();
+		if (pwm < 0)
+			motor.TurnRight();
+		else
+			motor.TurnLeft();
+	}
+	if (commands.has(CMD_DEBUG))
+	{
+		// Switching debug on starts all telemetry streams, switching it off stops
+		// them; repeated debug:1 (keep-alive) does not reset changed rates
+		bool debugRequested = commands.isOn(CMD_DEBUG);
+		if (debugRequested && !debug)
+			telemetryRequestAll(TELEMETRY_DEBUG_RATE_HZ);
+		else if (!debugRequested && debug)
+			telemetryRequestAll(TELEMETRY_STOP);
+		debug = debugRequested;
+	}
+	// Current PI gains: update only the received ones, then reload both
+	if (commands.has(CMD_CKP) || commands.has(CMD_CKI))
+	{
+		if (commands.has(CMD_CKP))
+			currentPropGain = commands.get(CMD_CKP);
+		if (commands.has(CMD_CKI))
+			currentIntGain = commands.get(CMD_CKI);
+		currentControlSetGains(currentPropGain, currentIntGain);
+	}
+	if (commands.has(CMD_IMAX))
+	{
+		// Current limit [A]: limits the current loop and the speed PID output
+		float limitmA = commands.get(CMD_IMAX) * MILLIAMPERE_PER_AMPERE_F;
+		if (limitmA > CURRENT_LIMIT_MA)
+			limitmA = CURRENT_LIMIT_MA;
+		else if (!(limitmA > 0.0f)) // also catches NaN
+			limitmA = 0.0f;
+		currentLimitA = limitmA / MILLIAMPERE_PER_AMPERE_F;
+		currentControlSetLimit(limitmA);
+		updateSpeedPidRange();
+	}
+	if (commands.has(CMD_IFF))
+	{
+		// Friction feed-forward [A], 0 = off; the current loop clamps to the limit
+		float feedForwardmA = commands.get(CMD_IFF) * MILLIAMPERE_PER_AMPERE_F;
+		if (!(feedForwardmA > 0.0f)) // also catches NaN
+			feedForwardmA = 0.0f;
+		else if (feedForwardmA > CURRENT_LIMIT_MA)
+			feedForwardmA = CURRENT_LIMIT_MA;
+		frictionFfmA = feedForwardmA;
+		updateSpeedPidRange();
+	}
+	// Telemetry requests: value = rate [Hz], 0 = one-shot, < 0 = stop (telemetry.h)
+	for (uint32_t topic = 0; topic < TELEMETRY_TOPIC_COUNT; topic++)
+	{
+		if (commands.has(telemetryCommands[topic]))
+			telemetryRequest((TelemetryTopic)topic, commands.get(telemetryCommands[topic]));
+	}
+}
 
 /* USER CODE END 4 */
 
