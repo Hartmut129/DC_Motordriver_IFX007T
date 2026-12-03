@@ -86,7 +86,14 @@ VCP_FIFO vcp_rx_fifo;
   */
 
 /* USER CODE BEGIN PRIVATE_DEFINES */
-#define RX_BUFFER_MAX_WRITE_INDEX APP_RX_DATA_SIZE
+#define VCP_INIT_TIMEOUT_MS 300U ///< Maximum wait for the host to configure the CDC device [ms].
+#define VCP_INIT_POLL_MS 1U      ///< Poll interval while waiting for the CDC device [ms].
+/// Highest FIFO write index for the next USB packet: the driver writes a whole
+/// packet (up to CDC_DATA_FS_MAX_PACKET_SIZE bytes) at the write index, so it
+/// must wrap while a full packet still fits into the buffer. (Was
+/// APP_RX_DATA_SIZE: a packet starting shortly before the end overwrote the
+/// memory behind UserRxBufferFS, e.g. vcp_rx_fifo -> HardFault.)
+#define RX_BUFFER_MAX_WRITE_INDEX (APP_RX_DATA_SIZE - CDC_DATA_FS_MAX_PACKET_SIZE)
 /* USER CODE END PRIVATE_DEFINES */
 
 /**
@@ -340,25 +347,24 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len)
 /**
  * @brief Wait until the USB CDC device has been initialised by the host.
  *
- * Polls until CDC_Init_FS() has set up the Tx FIFO buffer (max. ~300 ms).
+ * Polls until CDC_Init_FS() has set up the Tx FIFO buffer (max. VCP_INIT_TIMEOUT_MS).
  *
  * @return 0 on success, 1 on timeout.
  */
 int vcp_init ()
 {
-	uint8_t usb_init_error = 0;
-	uint16_t timeout = 0;
-	usb_init_error = 0;
+	uint8_t initError = 0;
+	uint32_t waitedMs = 0;
   while (vcp_tx_fifo.data == 0)		// Wait until the CDC library calls CDC_Init_FS, by checking for a non-null buffer pointer
   {
-	  HAL_Delay(1);
-	  timeout++;
-	  if (timeout > 300) {
-		  usb_init_error = 1;
+	  HAL_Delay(VCP_INIT_POLL_MS);
+	  waitedMs += VCP_INIT_POLL_MS;
+	  if (waitedMs > VCP_INIT_TIMEOUT_MS) {
+		  initError = 1;
 		  break;
 	  }
   }
-  return usb_init_error;
+  return initError;
 }
 
 /**

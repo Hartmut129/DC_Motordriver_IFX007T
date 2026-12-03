@@ -8,10 +8,12 @@
 #include "commands.hpp"
 
 #include <string.h>
+#include <limits.h>
 
-#include "communication.h"
+#include "communication.hpp"
 
-static_assert(CMD_COUNT <= 16, "receivedMask (uint16_t) has one bit per command");
+// Every command needs its own bit in receivedMask
+static_assert(CMD_COUNT <= sizeof(CommandSet::receivedMask) * CHAR_BIT, "receivedMask has one bit per command");
 
 /// Key string of every command, in CommandId order.
 static const char *const commandKeys[CMD_COUNT] = {
@@ -29,8 +31,14 @@ static const char *const commandKeys[CMD_COUNT] = {
 	"cki",		// CMD_CKI
 	"imax",		// CMD_IMAX
 	"iff",		// CMD_IFF
-	"kpl",		// CMD_KPL
-	"kil",		// CMD_KIL
+	"amp",		// CMD_AMP
+	"volt",		// CMD_VOLT
+	"rpm",		// CMD_RPM
+	"dist",		// CMD_DIST
+	"y",		// CMD_Y
+	"setpoint", // CMD_SETPOINT
+	"ts",		// CMD_TS
+	"tp",		// CMD_TP
 };
 
 /// Split key/value pairs of the last command string.
@@ -52,7 +60,7 @@ uint8_t parseCommands(const char *text, CommandSet &commands)
 			if (strcmp(pair.key, commandKeys[id]) == 0)
 			{
 				commands.value[id] = pair.value;
-				commands.receivedMask |= (uint16_t)(1U << id); // mark command as received
+				commands.receivedMask |= (uint32_t)(1UL << id); // mark command as received
 				knownCount++;
 				break;
 			}

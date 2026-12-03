@@ -47,7 +47,8 @@ USBD_HandleTypeDef hUsbDeviceFS;
  * -- Insert your variables declaration here --
  */
 /* USER CODE BEGIN 0 */
-
+#define USB_DISCONNECT_MS 10U ///< D+ held low so the host detects a disconnect [ms].
+#define USB_SETTLE_MS 3U      ///< Wait after releasing D+ before the USB start [ms].
 /* USER CODE END 0 */
 
 /*
@@ -83,10 +84,10 @@ void MX_USB_DEVICE_Init(void)
 
 
 	  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_12, GPIO_PIN_RESET);
-	  HAL_Delay(10);
+	  HAL_Delay(USB_DISCONNECT_MS); // forces re-enumeration after a reset
 	  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_12, GPIO_PIN_SET);
 	//  HAL_GPIO_WritePin(usb_GPIO_Port, usb_Pin, GPIO_PIN_SET);
-	  HAL_Delay(3);
+	  HAL_Delay(USB_SETTLE_MS);
 
   /* USER CODE END USB_DEVICE_Init_PreTreatment */
 

@@ -11,6 +11,7 @@
 
 #include "motor_rpm.h"
 #include <stdbool.h>
+#include <math.h>
 #include "usbd_cdc_if.h"
 
 /// Measurement state, set by initMotorRPM(). All functions of this module work on it.
@@ -18,6 +19,17 @@ Motordata *motorData = NULL;
 #define SECONDS_PER_MINUTE 60.0f
 #define MILLISECONDS_PER_SECOND 1000.0f
 #define SPEED_RING_MASK (SPEED_RING_SIZE - 1U)
+#define QUARTERS_PER_TURN 4U                    ///< Zero crossing detection: first / last quarter of a turn.
+#define WINDOW_PARTS_PER_PID_PERIOD 2.0f        ///< Speed window at most 1/2 of the PID period.
+#define ADAPT_STEP_FACTOR 2U                    ///< Window / PID period are doubled or halved per step.
+#define ENCODER_COUNTER_MASK 0xFFFFU            ///< TIM1 is a 16 bit counter.
+#define ENCODER_COUNTER_RANGE 0x10000           ///< Number of TIM1 counter values (2^16).
+#define ENCODER_COUNTER_HALF (ENCODER_COUNTER_RANGE / 2) ///< Larger changes per tick are counter overflows.
+#define AS5047P_NOISE_COUNTS 5                  ///< AS5047P count changes up to this value are treated as noise.
+#define AS5047P_SETTINGS1 0b00100101U           ///< AS5047P SETTINGS1 register value (see datasheet).
+#define AS5047P_SETTINGS2 0b00000000U           ///< AS5047P SETTINGS2 register value (see datasheet).
+#define ANGLE_NOISE_DEG 0.5f                    ///< Angle changes below this value are treated as noise [deg].
+#define EXTI_LINES_PER_EXTICR 4U                ///< SYSCFG_EXTICRx registers hold 4 EXTI lines each.
 
 /* Sliding speed window (A/B encoder). Written in the TIM4 ISR and, with the
  * TIM4 interrupt disabled, in setSpeedWindow() -> volatile. */
@@ -25,7 +37,7 @@ static volatile int16_t _speedRing[SPEED_RING_SIZE]; ///< Count change of the la
 static volatile uint8_t _speedRingIndex = 0;         ///< Next slot to write in _speedRing.
 static volatile uint8_t _speedWindowTicks = 1;       ///< Window length N [update ticks].
 static volatile int32_t _speedWindowSum = 0;         ///< Sum of the newest N entries of _speedRing.
-static volatile float _speedRpmFactor = 0.0f;        ///< rpm per count in the window: 60 / (ENCODERPULSES * N * timefactor).
+static volatile float _speedRpmFactor = 0.0f;        ///< rpm per count in the window: 60 / (ENCODERPULSES * N * updatePeriod).
 
 /**
  * @brief Set a new window length and rebuild sum and scaling factor.
@@ -40,7 +52,7 @@ static void setSpeedWindow(uint8_t ticks)
 		sum += _speedRing[(uint8_t)(_speedRingIndex - age) & SPEED_RING_MASK];
 	_speedWindowSum = sum;
 	_speedWindowTicks = ticks;
-	_speedRpmFactor = SECONDS_PER_MINUTE / ((float)ENCODERPULSES * (float)ticks * motorData->timefactor);
+	_speedRpmFactor = SECONDS_PER_MINUTE / ((float)ENCODERPULSES * (float)ticks * motorData->updatePeriod);
 	NVIC_EnableIRQ(TIM4_IRQn);
 }
 
@@ -129,26 +141,14 @@ void initMotorRPM(as5047p_handle_t *encoderhandle, int timing, Motordata *motord
 
 		// Configure SETTINGS1 and SETTINGS2.
 
-		float temp = 0;
-		uint16_t counts = 0;
+		float startAngle = 0;
+		uint16_t startPosition = 0;
 		motorData->_displacement = 0;
 		motorData->_rpm = 0;
 		motorData->encoder = NULL;
-		if (encoderhandle)
-		{
-			motorData->encoder = encoderhandle;
-			// SETTINGS1 = 0b00100101, SETTINGS2 = 0 (see AS5047P datasheet)
-			as5047p_config(motorData->encoder, 0b00100101, 0b00000000);
-			// Read the start position as reference for the first delta calculation
-			as5047p_get_angle(motorData->encoder, without_daec, &temp);
-			as5047p_get_position(motorData->encoder, without_daec, &counts);
-			motorData->currentcounts = counts;
-			motorData->old_counts = counts;
-			motorData->currentangle = temp;
-			motorData->oldangle = temp;
-		}
+
 		// Interrupt period [s] = timer ticks / 72 MHz
-		motorData->timefactor = (double)1.0 / ((double)72000000.0 / (double)timing);
+		motorData->updatePeriod = (float)timing / (float)SystemCoreClock;
 
 		// Speed window: empty history, shortest window (1 tick)
 		for (uint8_t index = 0; index < SPEED_RING_SIZE; index++)
@@ -156,14 +156,28 @@ void initMotorRPM(as5047p_handle_t *encoderhandle, int timing, Motordata *motord
 		_speedRingIndex = 0;
 		setSpeedWindow(1);
 
-		if (!encoderhandle)
+
+		if (encoderhandle)
+		{
+			motorData->encoder = encoderhandle;
+			// SETTINGS1 = 0b00100101, SETTINGS2 = 0 (see AS5047P datasheet)
+			as5047p_config(motorData->encoder, AS5047P_SETTINGS1, AS5047P_SETTINGS2);
+			// Read the start position as reference for the first delta calculation
+			as5047p_get_angle(motorData->encoder, without_daec, &startAngle);
+			as5047p_get_position(motorData->encoder, without_daec, &startPosition);
+			motorData->currentCounts = startPosition;
+			motorData->lastCounts = startPosition;
+			motorData->currentAngle = startAngle;
+			motorData->lastAngle = startAngle;
+		}
+		else
 		{
 			// Edge timing for the A/B encoder: DWT cycle counter as time base
 			CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
 			DWT->CYCCNT = 0;
 			DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 			// EXTI8 = PA8 (encoder A, also TIM1_CH1), both edges, enabled by the TIM4 ISR at low speed
-			SYSCFG->EXTICR[2] &= ~SYSCFG_EXTICR3_EXTI8; // port A
+			SYSCFG->EXTICR[EDGE_EXTI_LINE / EXTI_LINES_PER_EXTICR] &= ~SYSCFG_EXTICR3_EXTI8; // port A
 			EXTI->RTSR |= EDGE_EXTI_MASK;
 			EXTI->FTSR |= EDGE_EXTI_MASK;
 			setEdgeMode(false);
@@ -177,7 +191,7 @@ void initMotorRPM(as5047p_handle_t *encoderhandle, int timing, Motordata *motord
 //_________________________________________________________________________________________________________
 /// @brief Periodic speed/distance update for the AS5047P using raw counts.
 ///
-/// Must be called with a constant period (timefactor) from the timer ISR.
+/// Must be called with a constant period (updatePeriod) from the timer ISR.
 /// Reads the raw 14-bit position, computes the signed count difference to the
 /// previous call (taking the wrap-around at 0/16383 into account), and updates
 /// displacement [revolutions] and rpm.
@@ -189,8 +203,8 @@ void initMotorRPM(as5047p_handle_t *encoderhandle, int timing, Motordata *motord
 void updateISR(void)
 {
 
-	uint8_t zerocrossing = 0;
-	int32_t tempcounts = 0; // signed position change since last call
+	uint8_t zeroCrossing = 0;
+	int32_t countChange = 0; // signed position change since last call
 	uint16_t position = 0;
 
 	if (!motorData || !motorData->encoder)
@@ -199,28 +213,28 @@ void updateISR(void)
 	int8_t error = as5047p_get_position(motorData->encoder, without_daec, &position);
 	if (error == 0)
 	{
-		motorData->currentcounts = position;
+		motorData->currentCounts = position;
 
 		//-------------------------------Detect Encoder Zerocrossing-------------------------------------------------------
 		// A zero crossing is assumed if the position jumps between the first and
 		// the last quarter of a revolution.
-		if ((motorData->currentcounts < (ENCODERPULSES / 4)) &&
-			(motorData->old_counts > (ENCODERPULSES - (ENCODERPULSES / 4))))
+		if ((motorData->currentCounts < (ENCODERPULSES / QUARTERS_PER_TURN)) &&
+			(motorData->lastCounts > (ENCODERPULSES - (ENCODERPULSES / QUARTERS_PER_TURN))))
 		{ // Positive crosssing zero
 			// motor direction is inverted in gearbox therefor  clockwise countdirection is negative
 
 			// motorData->displacement++;      //full rotations are used to calculate the distance travelled
-			zerocrossing = 1;
+			zeroCrossing = 1;
 		}
-		else if (motorData->currentcounts > (ENCODERPULSES - ENCODERPULSES / 4) &&
-				 (motorData->old_counts < ENCODERPULSES / 4))
+		else if (motorData->currentCounts > (ENCODERPULSES - ENCODERPULSES / QUARTERS_PER_TURN) &&
+				 (motorData->lastCounts < ENCODERPULSES / QUARTERS_PER_TURN))
 		{ // negative crossing zero
 
 			// motorData->displacement--;
-			zerocrossing = 1;
+			zeroCrossing = 1;
 		}
 		// everything else should not be crossing zero;
-		// only if rpm is too high to process at least two samples per revolution there might be a zerocrossing
+		// only if rpm is too high to process at least two samples per revolution there might be a zeroCrossing
 		// as the nyquist theorem states this causes aliasing and will result in a lower speed to be calculated
 
 		// there are four cases wich have to be taken care off
@@ -230,42 +244,39 @@ void updateISR(void)
 		//  4: Counterclockwise zero crossing, counts are decreasing but got set to maximum encoder counts due to full rotation;
 
 		// Case 1:
-		if ((motorData->currentcounts > motorData->old_counts) && !zerocrossing)
+		if ((motorData->currentCounts > motorData->lastCounts) && !zeroCrossing)
 		{
-			tempcounts = (motorData->currentcounts - motorData->old_counts); // gives  positive counts
+			countChange = (motorData->currentCounts - motorData->lastCounts); // gives  positive counts
 
 			// Case 2:
 		}
-		else if ((motorData->currentcounts < motorData->old_counts) && !zerocrossing)
+		else if ((motorData->currentCounts < motorData->lastCounts) && !zeroCrossing)
 		{
-			tempcounts = motorData->currentcounts - motorData->old_counts; // gives negative counts
+			countChange = motorData->currentCounts - motorData->lastCounts; // gives negative counts
 
 			// Case 3:
 		}
-		else if ((motorData->currentcounts < motorData->old_counts) && zerocrossing)
+		else if ((motorData->currentCounts < motorData->lastCounts) && zeroCrossing)
 		{
-			tempcounts = ((motorData->currentcounts + ENCODERPULSES) - motorData->old_counts); // gives  positive counts
+			countChange = ((motorData->currentCounts + ENCODERPULSES) - motorData->lastCounts); // gives  positive counts
 
 			// Case 4:
 		}
-		else if ((motorData->currentcounts > motorData->old_counts) && zerocrossing)
+		else if ((motorData->currentCounts > motorData->lastCounts) && zeroCrossing)
 		{
-			tempcounts = (motorData->currentcounts - (motorData->old_counts + ENCODERPULSES));
+			countChange = (motorData->currentCounts - (motorData->lastCounts + ENCODERPULSES));
 		}
-		else if (motorData->currentcounts == motorData->old_counts)
-		{ // nothing to do
-			;
-		}
-		if ((tempcounts >= -5) && (tempcounts <= 5))
+		// equal counts: no movement, countChange stays 0
+		if ((countChange >= -AS5047P_NOISE_COUNTS) && (countChange <= AS5047P_NOISE_COUNTS))
 		{ // ignore small changes to reduce noise
-			tempcounts = 0;
+			countChange = 0;
 		}
 
-		motorData->old_counts = motorData->currentcounts;
+		motorData->lastCounts = motorData->currentCounts;
 		// distance [rev] += counts / counts-per-revolution
-		motorData->_displacement += (float)tempcounts * (float)(1.0 / ENCODERPULSES);
+		motorData->_displacement += (float)countChange * (float)(1.0 / ENCODERPULSES);
 		// rpm = revolutions per interrupt period * 60 s / period [s]
-		motorData->_rpm = ((float)tempcounts * (float)(1 / (float)ENCODERPULSES) * 60.0) / motorData->timefactor;
+		motorData->_rpm = ((float)countChange / (float)ENCODERPULSES * SECONDS_PER_MINUTE) / motorData->updatePeriod;
 	}
 }
 //_________________________________________________________________________________________________________
@@ -282,25 +293,27 @@ void updateAngleISR(void)
 	if (!motorData || !motorData->encoder)
 		return;
 
-	int8_t error = as5047p_get_angle(motorData->encoder, without_daec, &motorData->currentangle);
+	int8_t error = as5047p_get_angle(motorData->encoder, without_daec, &motorData->currentAngle);
 	if (error == 0)
 	{
-		uint8_t zerocrossing = 0;
-		float deltaangle = 0; // signed angle change since last call [deg]
+		uint8_t zeroCrossing = 0;
+		float angleChange = 0; // signed angle change since last call [deg]
 		// Zero crossing: jump between the last and the first quarter of a revolution.
-		// The full revolution is contained in deltaangle (cases 3/4), so the
+		// The full revolution is contained in angleChange (cases 3/4), so the
 		// displacement is not changed here.
-		if (motorData->oldangle > 270 && motorData->currentangle < 90)
+		if (motorData->lastAngle > DEGREES_PER_TURN - DEGREES_PER_TURN / QUARTERS_PER_TURN &&
+			motorData->currentAngle < DEGREES_PER_TURN / QUARTERS_PER_TURN)
 		{ // positive zero crossing
-			zerocrossing = 1;
+			zeroCrossing = 1;
 		}
-		else if (motorData->oldangle < 90 && motorData->currentangle > 270)
+		else if (motorData->lastAngle < DEGREES_PER_TURN / QUARTERS_PER_TURN &&
+				 motorData->currentAngle > DEGREES_PER_TURN - DEGREES_PER_TURN / QUARTERS_PER_TURN)
 		{ // negative zero crossing
-			zerocrossing = 1;
+			zeroCrossing = 1;
 		}
 
 		// everything else should not be crossing zero;
-		// only if rpm is too high to process at least two samples per revolution there might be a zerocrossing
+		// only if rpm is too high to process at least two samples per revolution there might be a zeroCrossing
 		// as the nyquist theorem states this causes aliasing and will result in a lower speed to be calculated
 
 		// there are four cases wich have to be taken care off
@@ -310,36 +323,36 @@ void updateAngleISR(void)
 		//  4: Counterclockwise zero crossing, counts are decreasing but got set to maximum encoder counts due to full rotation;
 
 		// Case 1:
-		if ((motorData->currentangle > motorData->oldangle) && !zerocrossing)
+		if ((motorData->currentAngle > motorData->lastAngle) && !zeroCrossing)
 		{
-			deltaangle = (motorData->currentangle - motorData->oldangle); // gives  positive counts
+			angleChange = (motorData->currentAngle - motorData->lastAngle); // gives  positive counts
 
 			// Case 2:
 		}
-		else if ((motorData->currentangle < motorData->oldangle) && !zerocrossing)
+		else if ((motorData->currentAngle < motorData->lastAngle) && !zeroCrossing)
 		{
-			deltaangle = motorData->currentangle - motorData->oldangle; // gives negative counts
+			angleChange = motorData->currentAngle - motorData->lastAngle; // gives negative counts
 
 			// Case 3:
 		}
-		else if ((motorData->currentangle < motorData->oldangle) && zerocrossing)
+		else if ((motorData->currentAngle < motorData->lastAngle) && zeroCrossing)
 		{
-			deltaangle = ((motorData->currentangle + 360.) - motorData->oldangle);
+			angleChange = ((motorData->currentAngle + DEGREES_PER_TURN) - motorData->lastAngle);
 
 			// Case 4:
 		}
-		else if ((motorData->currentangle > motorData->oldangle) && zerocrossing)
+		else if ((motorData->currentAngle > motorData->lastAngle) && zeroCrossing)
 		{
-			deltaangle = (motorData->currentangle - (motorData->oldangle + 360.f));
+			angleChange = (motorData->currentAngle - (motorData->lastAngle + DEGREES_PER_TURN));
 		}
 
 		// Ignore changes below 0.5 deg (noise / standstill)
-		if (deltaangle < 0.5f && deltaangle > -0.5f)
-			deltaangle = 0;
-		motorData->_rpm = (deltaangle * (float)inverse360 * 60.0f) / motorData->timefactor;
+		if (angleChange < ANGLE_NOISE_DEG && angleChange > -ANGLE_NOISE_DEG)
+			angleChange = 0;
+		motorData->_rpm = (angleChange * TURNS_PER_DEGREE * SECONDS_PER_MINUTE) / motorData->updatePeriod;
 
-		motorData->_displacement += deltaangle * (float)inverse360; // angles as fraction of revolution
-		motorData->oldangle = motorData->currentangle;
+		motorData->_displacement += angleChange * TURNS_PER_DEGREE; // angles as fraction of revolution
+		motorData->lastAngle = motorData->currentAngle;
 	}
 }
 //_________________________________________________________________________________________________________
@@ -352,12 +365,12 @@ void updateEncoderISR(void)
 	/*
 	 * Code for incrementalencodermode based rpm calculations
 	 */
-	static uint32_t oldcounts = 0;
+	static uint32_t lastCounterValue = 0;
 	if (motorData)
 	{
 		// register access is 32bit anyway so keep it; mask to the 16 bit counter
 		// (bit 31 = UIFCPY if UIFREMAP is ever enabled in TIM1->CR1)
-		uint32_t counter_temp = TIM1->CNT & 0xFFFFU;
+		uint32_t counterValue = TIM1->CNT & ENCODER_COUNTER_MASK;
 		/*
 			TIM1 is a 16 bit counter (0..0xFFFF), so the raw difference is in
 			-0xFFFF..+0xFFFF. A change larger than half the counter range can
@@ -367,12 +380,12 @@ void updateEncoderISR(void)
 			  down counting 0 -> 0xFFFF : old close to 0, new close to 0xFFFF
 			                              -> large positive diff, subtract 0x10000
 		*/
-		int32_t delta = (int32_t)counter_temp - (int32_t)oldcounts;
-		if (delta < -0x8000)
-			delta += 0x10000;	// overflow while counting up
-		else if (delta > 0x7FFF)
-			delta -= 0x10000;	// underflow while counting down
-		oldcounts = counter_temp;
+		int32_t delta = (int32_t)counterValue - (int32_t)lastCounterValue;
+		if (delta < -ENCODER_COUNTER_HALF)
+			delta += ENCODER_COUNTER_RANGE;	// overflow while counting up
+		else if (delta >= ENCODER_COUNTER_HALF)
+			delta -= ENCODER_COUNTER_RANGE;	// underflow while counting down
+		lastCounterValue = counterValue;
 		counter += delta;
 
 		// Sliding window over the newest N ticks: add the new change, drop the
@@ -414,10 +427,10 @@ void updateEncoderISR(void)
 
 //_________________________________________________________________________________________________________
 /// @brief Adapt speed window and PID period to the current speed (see motor_rpm.h).
-uint32_t adaptSpeedSampling(uint32_t pidPeriodMs, bool controlActive)
+uint32_t adaptSpeedSampling(uint32_t pidPeriodms, bool controlActive)
 {
 	if (!motorData || motorData->encoder)
-		return pidPeriodMs; // only for the A/B encoder
+		return pidPeriodms; // only for the A/B encoder
 
 	// No speed control running: back to nominal so the next start reacts fast
 	if (!controlActive)
@@ -427,7 +440,7 @@ uint32_t adaptSpeedSampling(uint32_t pidPeriodMs, bool controlActive)
 		return SPEED_PID_PERIOD_MIN_MS;
 	}
 
-	float tickMs = motorData->timefactor * MILLISECONDS_PER_SECOND;
+	float tickms = motorData->updatePeriod * MILLISECONDS_PER_SECOND;
 	int32_t sum = _speedWindowSum;
 	// counts in the window, either direction
 	uint32_t counts;
@@ -439,10 +452,10 @@ uint32_t adaptSpeedSampling(uint32_t pidPeriodMs, bool controlActive)
 	bool periodIncreased = false;
 
 	// Longest window allowed by the PID period: half of it, limited by the history length
-	uint32_t maxTicks = (uint32_t)((float)pidPeriodMs / 2.0f / tickMs);
+	uint32_t maxTicks = (uint32_t)((float)pidPeriodms / WINDOW_PARTS_PER_PID_PERIOD / tickms);
 	if (maxTicks > SPEED_RING_SIZE - 1U)
 		maxTicks = SPEED_RING_SIZE - 1U;
-	if (maxTicks < 1U)
+	else if (maxTicks < 1U)
 		maxTicks = 1U;
 
 	if (counts > 0U && counts < SPEED_COUNTS_MIN)
@@ -451,30 +464,30 @@ uint32_t adaptSpeedSampling(uint32_t pidPeriodMs, bool controlActive)
 		// window is at its limit. 0 counts = motor stopped: keep fast sampling.
 		if (ticks < maxTicks)
 		{
-			ticks *= 2U;
+			ticks *= ADAPT_STEP_FACTOR;
 			if (ticks > maxTicks)
 				ticks = maxTicks;
 		}
-		else if (pidPeriodMs < SPEED_PID_PERIOD_MAX_MS)
+		else if (pidPeriodms < SPEED_PID_PERIOD_MAX_MS)
 		{
-			pidPeriodMs *= 2U;
+			pidPeriodms *= ADAPT_STEP_FACTOR;
 			periodIncreased = true;
 		}
 	}
 	else if (counts > SPEED_COUNTS_MAX && ticks > 1U)
 	{
-		ticks /= 2U; // too many counts: shorter window, faster reaction
+		ticks /= ADAPT_STEP_FACTOR; // too many counts: shorter window, faster reaction
 	}
 
 	// PID period much longer than the window: shorten it again (towards nominal)
-	if (!periodIncreased && pidPeriodMs > SPEED_PID_PERIOD_MIN_MS &&
-		(float)pidPeriodMs > (float)SPEED_PID_WINDOW_RATIO * (float)ticks * tickMs)
+	if (!periodIncreased && pidPeriodms > SPEED_PID_PERIOD_MIN_MS &&
+		(float)pidPeriodms > (float)SPEED_PID_WINDOW_RATIO * (float)ticks * tickms)
 	{
-		pidPeriodMs /= 2U;
-		if (pidPeriodMs < SPEED_PID_PERIOD_MIN_MS)
-			pidPeriodMs = SPEED_PID_PERIOD_MIN_MS;
+		pidPeriodms /= ADAPT_STEP_FACTOR;
+		if (pidPeriodms < SPEED_PID_PERIOD_MIN_MS)
+			pidPeriodms = SPEED_PID_PERIOD_MIN_MS;
 		// keep the window within half of the new period
-		uint32_t limit = (uint32_t)((float)pidPeriodMs / 2.0f / tickMs);
+		uint32_t limit = (uint32_t)((float)pidPeriodms / WINDOW_PARTS_PER_PID_PERIOD / tickms);
 		if (limit < 1U)
 			limit = 1U;
 		if (ticks > limit)
@@ -483,14 +496,14 @@ uint32_t adaptSpeedSampling(uint32_t pidPeriodMs, bool controlActive)
 
 	if (ticks != _speedWindowTicks)
 		setSpeedWindow((uint8_t)ticks);
-	return pidPeriodMs;
+	return pidPeriodms;
 }
 
-uint32_t getSpeedWindowMs(void)
+uint32_t getSpeedWindowms(void)
 {
 	if (!motorData)
 		return 0;
-	return (uint32_t)((float)_speedWindowTicks * motorData->timefactor * MILLISECONDS_PER_SECOND + 0.5f);
+	return (uint32_t)lroundf((float)_speedWindowTicks * motorData->updatePeriod * MILLISECONDS_PER_SECOND);
 }
 //_________________________________________________________________________________________________________
 
@@ -546,13 +559,13 @@ void setZero(void)
 	// New reference for the next update (no jump in rpm/displacement)
 	if (as5047p_get_position(motorData->encoder, without_daec, &position) == 0)
 	{
-		motorData->currentcounts = position;
-		motorData->old_counts = position;
+		motorData->currentCounts = position;
+		motorData->lastCounts = position;
 	}
 	if (as5047p_get_angle(motorData->encoder, without_daec, &angle) == 0)
 	{
-		motorData->currentangle = angle;
-		motorData->oldangle = angle;
+		motorData->currentAngle = angle;
+		motorData->lastAngle = angle;
 	}
 	NVIC_EnableIRQ(TIM4_IRQn);
 }

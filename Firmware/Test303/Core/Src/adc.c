@@ -21,7 +21,7 @@
 #include "adc.h"
 
 /* USER CODE BEGIN 0 */
-
+#include "analog.h"
 /* USER CODE END 0 */
 
 ADC_HandleTypeDef hadc1;
@@ -104,7 +104,7 @@ void MX_ADC1_Init(void)
   sConfigInjected.InjectedSamplingTime = ADC_SAMPLETIME_19CYCLES_5; // op-amp output, low impedance
   sConfigInjected.InjectedOffsetNumber = ADC_OFFSET_NONE;
   sConfigInjected.InjectedOffset = 0;
-  sConfigInjected.InjectedNbrOfConversion = 2;
+  sConfigInjected.InjectedNbrOfConversion = ANALOG_INJECTED_CHANNELS;
   sConfigInjected.InjectedDiscontinuousConvMode = DISABLE;
   sConfigInjected.AutoInjectedConv = DISABLE;
   sConfigInjected.QueueInjectedContext = DISABLE;

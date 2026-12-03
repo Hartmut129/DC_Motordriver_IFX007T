@@ -5,13 +5,13 @@
  *      Author: Laptop
  *
  * @brief Implementation of the BTS7960 / IFX007T H-bridge driver class.
- *        See BTS7960.h for a description of the control scheme.
+ *        See BTS7960.hpp for a description of the control scheme.
  */
 
 
 
 
-#include "BTS7960.h"
+#include "BTS7960.hpp"
 #include "main.h"
 
 /**
@@ -21,16 +21,16 @@
  * already be initialised by the CubeMX code. No direction is active afterwards,
  * so Update() has no effect until TurnLeft()/TurnRight() is called.
  *
- * @param L_EN  Enable pin of the left half-bridge.
- * @param R_EN  Enable pin of the right half-bridge.
- * @param L_PWM PWM output for the left direction.
- * @param R_PWM PWM output for the right direction.
+ * @param leftEnablePin  Enable pin of the left half-bridge.
+ * @param rightEnablePin Enable pin of the right half-bridge.
+ * @param leftPwmOut     PWM output for the left direction.
+ * @param rightPwmOut    PWM output for the right direction.
  */
-BTS7960::BTS7960(Pin L_EN, Pin R_EN, Pwm L_PWM, Pwm R_PWM){
-	_R_PWM = R_PWM;
-	_L_PWM = L_PWM;
-	_L_EN = L_EN;
-	_R_EN = R_EN;
+BTS7960::BTS7960(Pin leftEnablePin, Pin rightEnablePin, Pwm leftPwmOut, Pwm rightPwmOut){
+	rightPwm = rightPwmOut;
+	leftPwm = leftPwmOut;
+	leftEnable = leftEnablePin;
+	rightEnable = rightEnablePin;
 	// No active direction yet
 	active.Timer = nullptr;
 	active.value = nullptr;
@@ -41,18 +41,20 @@ BTS7960::BTS7960(Pin L_EN, Pin R_EN, Pwm L_PWM, Pwm R_PWM){
 /**
  * @brief Construct a driver with a single shared enable pin.
  *
- * Note: only _R_EN is set; _L_EN stays uninitialised, but Enable()/Disable()
- * still write to it.
+ * The shared pin is used as left and right enable pin, so Enable()/Disable()
+ * always write a valid pin.
  *
- * @param EN    Shared enable pin.
- * @param L_PWM PWM output for the left direction.
- * @param R_PWM PWM output for the right direction.
- * @param timer Unused.
+ * @param enablePin   Shared enable pin.
+ * @param leftPwmOut  PWM output for the left direction.
+ * @param rightPwmOut PWM output for the right direction.
+ * @param timerUnused Not used.
  */
-BTS7960::BTS7960(Pin EN, Pwm L_PWM, Pwm R_PWM,Pwm timer){
-	_R_PWM = R_PWM;
-	_L_PWM = L_PWM;
-	_R_EN = EN;
+BTS7960::BTS7960(Pin enablePin, Pwm leftPwmOut, Pwm rightPwmOut, Pwm timerUnused){
+	(void)timerUnused;
+	rightPwm = rightPwmOut;
+	leftPwm = leftPwmOut;
+	leftEnable = enablePin;
+	rightEnable = enablePin;
 	active.Timer = nullptr;
 	active.value = nullptr;
 	active.Channel = 0;
@@ -78,9 +80,9 @@ void BTS7960::TurnRight(){
 	 * geschaltet werden, muss der entsprechende pin zuerst als  Output ireinitialisiert werden und bei wiederverwenung als pwm der Pin der Timer?
 	 * zuerst deinitialisiert und dan reinitialisiert werden.
 	 */
-	*_L_PWM.value = 0;
-	*_R_PWM.value = 0;
-	active = _R_PWM;
+	*leftPwm.value = 0;
+	*rightPwm.value = 0;
+	active = rightPwm;
 	initialised = 1;
 }
 
@@ -91,9 +93,9 @@ void BTS7960::TurnRight(){
  */
 void BTS7960::TurnLeft(){
 
-	*_L_PWM.value = 0;
-	*_R_PWM.value = 0;
-	active = _L_PWM;
+	*leftPwm.value = 0;
+	*rightPwm.value = 0;
+	active = leftPwm;
 	initialised = 1;
 }
 
@@ -104,14 +106,14 @@ void BTS7960::TurnLeft(){
  * several channels: sets the CCxE bits in CCER, sets MOE for advanced timers
  * (TIM1/TIM8/...) and starts the counter.
  *
- * @param tim  Timer instance, e.g. TIM3.
- * @param mask OR-combination of MOTOR_PWM_CHANNEL_x (TIM_CCER_CCxE bits).
+ * @param timer       Timer instance, e.g. TIM3.
+ * @param channelMask OR-combination of MOTOR_PWM_CHANNEL_x (TIM_CCER_CCxE bits).
  */
-static void pwmOutputsEnable(TIM_TypeDef *tim, uint32_t mask){
-	tim->CCER |= mask;                 // enable the channel outputs
-	if (IS_TIM_BREAK_INSTANCE(tim))
-		tim->BDTR |= TIM_BDTR_MOE;     // main output enable (advanced timers only)
-	tim->CR1 |= TIM_CR1_CEN;           // start counter (no effect if already running)
+static void pwmOutputsEnable(TIM_TypeDef *timer, uint32_t channelMask){
+	timer->CCER |= channelMask;          // enable the channel outputs
+	if (IS_TIM_BREAK_INSTANCE(timer))
+		timer->BDTR |= TIM_BDTR_MOE;     // main output enable (advanced timers only)
+	timer->CR1 |= TIM_CR1_CEN;           // start counter (no effect if already running)
 }
 
 /**
@@ -122,14 +124,14 @@ static void pwmOutputsEnable(TIM_TypeDef *tim, uint32_t mask){
  * channel of the timer is enabled anymore. Unlike the HAL, the counter keeps
  * running: TIM3 also triggers the ADC (current and battery measurement).
  *
- * @param tim  Timer instance, e.g. TIM3.
- * @param mask OR-combination of MOTOR_PWM_CHANNEL_x (TIM_CCER_CCxE bits).
+ * @param timer       Timer instance, e.g. TIM3.
+ * @param channelMask OR-combination of MOTOR_PWM_CHANNEL_x (TIM_CCER_CCxE bits).
  */
-static void pwmOutputsDisable(TIM_TypeDef *tim, uint32_t mask){
-	tim->CCER &= ~mask;                // disable the channel outputs
-	if ((tim->CCER & TIM_CCER_CCxE_MASK) == 0U){
-		if (IS_TIM_BREAK_INSTANCE(tim))
-			tim->BDTR &= ~TIM_BDTR_MOE;
+static void pwmOutputsDisable(TIM_TypeDef *timer, uint32_t channelMask){
+	timer->CCER &= ~channelMask;         // disable the channel outputs
+	// No channel of this timer enabled anymore: main output off (advanced timers only)
+	if ((timer->CCER & TIM_CCER_CCxE_MASK) == 0U && IS_TIM_BREAK_INSTANCE(timer)){
+		timer->BDTR &= ~TIM_BDTR_MOE;
 	}
 }
 
@@ -143,20 +145,20 @@ static void pwmOutputsDisable(TIM_TypeDef *tim, uint32_t mask){
  */
 void BTS7960::Enable(){
 
-	TIM_TypeDef *ltim = _L_PWM.Timer->Instance;
-	TIM_TypeDef *rtim = _R_PWM.Timer->Instance;
+	TIM_TypeDef *leftTimer = leftPwm.Timer->Instance;
+	TIM_TypeDef *rightTimer = rightPwm.Timer->Instance;
 
-	if(ltim == rtim){
+	if(leftTimer == rightTimer){
 		// Both PWM channels on the same timer (TIM3 CH3/CH4 on this board)
-		pwmOutputsEnable(ltim, _L_PWM.Channel | _R_PWM.Channel);
+		pwmOutputsEnable(leftTimer, leftPwm.Channel | rightPwm.Channel);
 	}else{
 		// PWM channels on different timers
-		pwmOutputsEnable(ltim, _L_PWM.Channel);
-		pwmOutputsEnable(rtim, _R_PWM.Channel);
+		pwmOutputsEnable(leftTimer, leftPwm.Channel);
+		pwmOutputsEnable(rightTimer, rightPwm.Channel);
 	}
 	// Activate both half-bridges
-	HAL_GPIO_WritePin(_L_EN.GPIO_Port, _L_EN.GPIO_Pin, (GPIO_PinState)SET);
-	HAL_GPIO_WritePin(_R_EN.GPIO_Port, _R_EN.GPIO_Pin, (GPIO_PinState)SET);
+	HAL_GPIO_WritePin(leftEnable.GPIO_Port, leftEnable.GPIO_Pin, (GPIO_PinState)SET);
+	HAL_GPIO_WritePin(rightEnable.GPIO_Port, rightEnable.GPIO_Pin, (GPIO_PinState)SET);
 	running = 1;
 
 }
@@ -170,21 +172,21 @@ void BTS7960::Enable(){
  */
 void BTS7960::Disable(){
 
-	TIM_TypeDef *ltim = _L_PWM.Timer->Instance;
-	TIM_TypeDef *rtim = _R_PWM.Timer->Instance;
+	TIM_TypeDef *leftTimer = leftPwm.Timer->Instance;
+	TIM_TypeDef *rightTimer = rightPwm.Timer->Instance;
 
-	if(ltim == rtim){
+	if(leftTimer == rightTimer){
 		// Both PWM channels on the same timer (TIM3 CH3/CH4 on this board)
-		pwmOutputsDisable(ltim, _L_PWM.Channel | _R_PWM.Channel);
+		pwmOutputsDisable(leftTimer, leftPwm.Channel | rightPwm.Channel);
 	}else{
 		// PWM channels on different timers
-		pwmOutputsDisable(ltim, _L_PWM.Channel);
-		pwmOutputsDisable(rtim, _R_PWM.Channel);
+		pwmOutputsDisable(leftTimer, leftPwm.Channel);
+		pwmOutputsDisable(rightTimer, rightPwm.Channel);
 	}
 
 	// Deactivate both half-bridges
-	HAL_GPIO_WritePin(_L_EN.GPIO_Port, _L_EN.GPIO_Pin, (GPIO_PinState)RESET);
-	HAL_GPIO_WritePin(_R_EN.GPIO_Port, _R_EN.GPIO_Pin, (GPIO_PinState)RESET);
+	HAL_GPIO_WritePin(leftEnable.GPIO_Port, leftEnable.GPIO_Pin, (GPIO_PinState)RESET);
+	HAL_GPIO_WritePin(rightEnable.GPIO_Port, rightEnable.GPIO_Pin, (GPIO_PinState)RESET);
 	running = 0;
 }
 
@@ -197,8 +199,8 @@ void BTS7960::Disable(){
  */
 void BTS7960::Stop(){
 
-	*_L_PWM.value = 0;
-	*_R_PWM.value = 0;
+	*leftPwm.value = 0;
+	*rightPwm.value = 0;
 
 	initialised = 1;
 	running = 1;

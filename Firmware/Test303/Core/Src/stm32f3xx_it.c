@@ -27,6 +27,7 @@
 #include "motor_rpm.h"
 #include "analog.h"
 #include "current_control.hpp"
+#include "telemetry.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -93,7 +94,12 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  // Safety: the timers keep generating the last PWM while the CPU is stopped
+  // here, so switch the motor off first (register access only, no HAL)
+  TIM3->CCER = 0;                  // motor PWM outputs CH3/CH4 off
+  TIM3->CCR3 = 0;
+  TIM3->CCR4 = 0;
+  enable_GPIO_Port->BRR = enable_Pin; // INH low: both half-bridges off
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -271,6 +277,9 @@ void TIM4_IRQHandler(void)
   updateEncoderISR();
 
 #endif
+  // Speed and distance on request over USB (stream / one-shot)
+  telemetrySample(TELEMETRY_SPEED, (float)getRpm());
+  telemetrySample(TELEMETRY_DISTANCE, getRotations());
   /* USER CODE END TIM4_IRQn 1 */
 }
 

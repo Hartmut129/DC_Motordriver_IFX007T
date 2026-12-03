@@ -7,11 +7,14 @@
 #include "current_control.hpp"
 
 #include "main.h"
-#include "FastPID.h"
-#include "BTS7960.h"
+#include "FastPID.hpp"
+#include "BTS7960.hpp"
 
 /// Output width of the current PI: unsigned 16 bit -> duty 0..32767 (BTS7960::Update input range).
 #define CURRENT_DUTY_BITS 16
+/// With target 0, readings below this value are raised to it so the duty always
+/// decays to 0 (with cki 500: about 50000 duty counts/s = full duty in 0.65 s) [mA].
+#define CURRENT_ZERO_DECAY_MA 100.0f
 
 extern BTS7960 motor; ///< Motor driver (main.cpp).
 
@@ -19,8 +22,8 @@ static FastPID currentPid; ///< PI controller, current [mA] -> duty.
 
 /* Written by the main loop, read by the DMA interrupt -> volatile. */
 static volatile bool _loopEnabled = false;   ///< PI runs and writes the duty.
-static volatile float _targetMa = 0.0f;      ///< Current target [mA].
-static volatile float _limitMa = CURRENT_LIMIT_MA; ///< Current limit [mA].
+static volatile float _targetmA = 0.0f;      ///< Current target [mA].
+static volatile float _limitmA = CURRENT_LIMIT_MA; ///< Current limit [mA].
 
 void currentControlInit(float kp, float ki)
 {
@@ -37,25 +40,25 @@ bool currentControlSetGains(float kp, float ki)
 	return ok;
 }
 
-void currentControlSetTarget(float targetMa)
+void currentControlSetTarget(float targetmA)
 {
 	// Only driving currents: 0 .. limit (also catches NaN by the comparisons)
-	if (!(targetMa > 0.0f))
-		targetMa = 0.0f;
-	if (targetMa > _limitMa)
-		targetMa = _limitMa;
-	_targetMa = targetMa;
+	if (!(targetmA > 0.0f))
+		targetmA = 0.0f;
+	else if (targetmA > _limitmA)
+		targetmA = _limitmA;
+	_targetmA = targetmA;
 }
 
-void currentControlSetLimit(float limitMa)
+void currentControlSetLimit(float limitmA)
 {
-	if (!(limitMa > 0.0f))
-		limitMa = 0.0f;
-	if (limitMa > CURRENT_LIMIT_MA)
-		limitMa = CURRENT_LIMIT_MA;
-	_limitMa = limitMa;
-	if (_targetMa > limitMa)
-		_targetMa = limitMa;
+	if (!(limitmA > 0.0f))
+		limitmA = 0.0f;
+	else if (limitmA > CURRENT_LIMIT_MA)
+		limitmA = CURRENT_LIMIT_MA;
+	_limitmA = limitmA;
+	if (_targetmA > limitmA)
+		_targetmA = limitmA;
 }
 
 void currentControlEnable(bool enable)
@@ -74,14 +77,18 @@ void currentControlEnable(bool enable)
 	}
 }
 
-void currentControlStep(float measuredMa)
+void currentControlStep(float measuredmA)
 {
 	if (!_loopEnabled)
 		return;
 
-	// The measurement is always used: with very short pulses the samples can
-	// only read too low (never outside a pulse -> never too high), so the PI
-	// raises the duty until the pulse is long enough. It cannot get stuck.
-	float duty = currentPid.stepf(_targetMa, measuredMa);
+	// With very short pulses the samples can only read too low (never outside a
+	// pulse -> never too high), so the PI raises the duty until the pulse is long
+	// enough. With target 0 such a reading of ~0 mA would freeze the duty (error
+	// ~0, motor keeps turning slowly): then a minimum reading lets the duty decay.
+	float feedbackmA = measuredmA;
+	if (!(_targetmA > 0.0f) && feedbackmA < CURRENT_ZERO_DECAY_MA)
+		feedbackmA = CURRENT_ZERO_DECAY_MA;
+	float duty = currentPid.stepf(_targetmA, feedbackmA);
 	motor.Update((uint16_t)duty);
 }

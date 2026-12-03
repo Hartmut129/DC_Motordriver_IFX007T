@@ -93,6 +93,8 @@ extern "C" {
 /// Smallest trigger compare value: right after the counter minimum, so there is
 /// a trigger edge (current loop, battery measurement) even at duty 0.
 #define ADC_TRIGGER_MIN_TICKS 1U
+/// Number of injected conversions: battery voltage (rank 1) and VREFINT (rank 2).
+#define ANALOG_INJECTED_CHANNELS 2U
 /// PWM periods between two battery/VREFINT conversions (10 at 10 kHz = 1 ms).
 #define ANALOG_INJECTED_PERIODS 10U
 
@@ -129,17 +131,8 @@ void analogUpdateTrigger(void);
  */
 void analogAdcInterrupt(void);
 
-/**
- * @brief Average the current values collected since the last call (status output).
- * Call before reading analogMotorCurrent(), e.g. with every status message.
- */
-void analogProcess(void);
-
 /** @brief Battery voltage [V] from the latest injected conversion. */
 float analogBatteryVoltage(void);
-
-/** @brief Mean motor current [A] between the last two analogProcess() calls. */
-float analogMotorCurrent(void);
 
 #ifdef __cplusplus
 }

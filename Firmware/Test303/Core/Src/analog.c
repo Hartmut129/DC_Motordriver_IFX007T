@@ -8,6 +8,7 @@
 
 #include "analog.h"
 #include "adc.h"
+#include "telemetry.h"
 
 /// Priority of the ADC1 interrupt (below the current loop DMA at 0, above SysTick at 15).
 #define ADC_IRQ_PRIORITY 2U
@@ -30,10 +31,6 @@ static volatile uint32_t _injectedRaw = 0;
 /// updated with every new VREFINT reading (ADC ISR), used in the current ISR.
 static volatile float _currentScale = 0.0f;
 
-/// Sum and number of current values since the last analogProcess() (status output).
-static volatile float _currentSum = 0.0f;
-static volatile uint32_t _currentCount = 0;
-
 /// Trigger lead before the commanded pulse end [timer ticks], negative = after
 /// the end. Volatile so it can be changed at runtime (e.g. over SWD) to measure
 /// the step response of the current amplifier.
@@ -41,7 +38,6 @@ static volatile int32_t _adcTriggerLeadTicks = ADC_TRIGGER_LEAD_TICKS;
 
 static uint8_t injectedDivider = 0; ///< Counts PWM periods up to ANALOG_INJECTED_PERIODS.
 static float vrefintVoltage = 0.0f; ///< Calibrated VREFINT [V], set in analogStart().
-static float motorCurrent = 0.0f;   ///< Mean motor current [A] for the status output.
 
 /**
  * @brief mA per raw sample sum, from the calibrated VREFINT and its raw reading:
@@ -90,6 +86,9 @@ void analogAdcInterrupt(void)
 		_injectedRaw = (battery << INJECTED_BATTERY_SHIFT) | (vrefint << INJECTED_VREFINT_SHIFT);
 		if (vrefint != 0U)
 			_currentScale = currentScale(vrefint); // follow VDDA changes
+		// Battery voltage is only calculated when requested over USB
+		if (telemetryWanted(TELEMETRY_VOLTAGE))
+			telemetrySample(TELEMETRY_VOLTAGE, analogBatteryVoltage());
 		LL_ADC_ClearFlag_JEOC(ADC1);
 		LL_ADC_ClearFlag_JEOS(ADC1);
 	}
@@ -105,10 +104,9 @@ float analogCurrentInterrupt(void)
 	uint32_t rawSum = 0;
 	for (uint32_t index = 0; index < CURRENT_SAMPLES_PER_PERIOD; index++)
 		rawSum += currentSamples[index];
-	float currentMa = (float)rawSum * _currentScale;
+	float currentmA = (float)rawSum * _currentScale;
 
-	_currentSum += currentMa;
-	_currentCount++;
+	telemetrySample(TELEMETRY_CURRENT, currentmA); // USB stream / one-shot (if requested)
 
 	// Battery / VREFINT every ANALOG_INJECTED_PERIODS PWM periods, directly after
 	// the current samples, so the injected conversion never delays a current sample
@@ -117,7 +115,7 @@ float analogCurrentInterrupt(void)
 		injectedDivider = 0;
 		analogTriggerInjected();
 	}
-	return currentMa;
+	return currentmA;
 }
 
 void analogUpdateTrigger(void)
@@ -132,23 +130,9 @@ void analogUpdateTrigger(void)
 	int32_t trigger = (int32_t)pulseEnd - _adcTriggerLeadTicks;
 	if (trigger < (int32_t)ADC_TRIGGER_MIN_TICKS)
 		trigger = (int32_t)ADC_TRIGGER_MIN_TICKS;
-	if (trigger >= (int32_t)TIM3->ARR)
+	else if (trigger >= (int32_t)TIM3->ARR)
 		trigger = (int32_t)TIM3->ARR - 1;
 	TIM3->CCR1 = (uint32_t)trigger;
-}
-
-void analogProcess(void)
-{
-	// Take and reset the accumulated current values (short lock against the 10 kHz ISR)
-	__disable_irq();
-	float sum = _currentSum;
-	uint32_t count = _currentCount;
-	_currentSum = 0.0f;
-	_currentCount = 0;
-	__enable_irq();
-
-	if (count > 0U)
-		motorCurrent = sum / (float)count / MILLIAMPERE_PER_AMPERE;
 }
 
 float analogBatteryVoltage(void)
@@ -161,9 +145,4 @@ float analogBatteryVoltage(void)
 
 	// raw -> pin voltage (VREFINT corrected) -> undo op-amp gain and divider
 	return (float)batteryRaw * (vrefintVoltage / (float)vrefintRaw) * (R_DIVIDER / BATTGAIN);
-}
-
-float analogMotorCurrent(void)
-{
-	return motorCurrent;
 }

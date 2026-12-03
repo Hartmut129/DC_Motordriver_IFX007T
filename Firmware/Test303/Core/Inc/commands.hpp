@@ -4,7 +4,7 @@
  * @brief Decoding of the ASCII commands received over the USB virtual COM port.
  *
  * The received text ("key:value;key:value;...") is split by parseString()
- * (communication.h) and every known key is stored in a CommandSet. This module
+ * (communication.hpp) and every known key is stored in a CommandSet. This module
  * has no knowledge of the motor, controller or servo; the caller decides what
  * to do with the decoded values.
  *
@@ -12,15 +12,25 @@
  *   speed    - speed setpoint [RPM], sign selects direction
  *   steering - servo position -1..1
  *   active   - on: enable motor driver, off: disable
- *   brake    - on: stop motor and reset PID, off: enable driver
+ *   brake    - on: stop motor (braked), reset PID, clear speed setpoint and pwm;
+ *              off: enable driver
  *   kp/ki/kd - PID gains
  *   kdf      - cutoff [Hz] of the low pass in the PID derivative path (0 = off)
  *   pwm      - open-loop PWM compare value (sign = direction), 0 = back to PID
- *   debug    - on: debug output, run without keep-alive
+ *   debug    - on: all telemetry streams at 20 Hz, run without keep-alive;
+ *              off: all streams off (only on a change of the debug state)
  *   ckp/cki  - gains of the inner current PI (duty counts per mA, per mA*s)
  *   imax     - current limit [A] of the speed control (0 .. 7 A)
  *   iff      - friction feed-forward current [A] at low speed (0 = off)
- *   kpl/kil  - speed PID gains at low speed (gain scheduling, see main.cpp)
+ * Telemetry requests (see telemetry.h), value = rate [Hz]: 0 = one-shot,
+ * > 0 = stream, < 0 = stop the stream:
+ *   amp      - motor current [A]
+ *   volt     - battery voltage [V]
+ *   rpm      - motor speed [rpm]
+ *   dist     - distance [revolutions]
+ *   y        - current target of the speed PID [mA]
+ *   setpoint - speed setpoint [rpm]
+ *   ts / tp  - speed window / speed PID period [ms]
  * A switch value counts as "on" when it is >= COMMAND_SWITCH_THRESHOLD.
  * Unknown keys are ignored. If a key appears more than once, the last value wins.
  */
@@ -50,8 +60,14 @@ enum CommandId : uint8_t
 	CMD_CKI,
 	CMD_IMAX,
 	CMD_IFF,
-	CMD_KPL,
-	CMD_KIL,
+	CMD_AMP,
+	CMD_VOLT,
+	CMD_RPM,
+	CMD_DIST,
+	CMD_Y,
+	CMD_SETPOINT,
+	CMD_TS,
+	CMD_TP,
 	CMD_COUNT ///< Number of known commands (not a command).
 };
 
@@ -60,7 +76,7 @@ enum CommandId : uint8_t
  */
 struct CommandSet
 {
-	uint16_t receivedMask;  ///< Bit n set = command with CommandId n was received.
+	uint32_t receivedMask;  ///< Bit n set = command with CommandId n was received.
 	float value[CMD_COUNT]; ///< Value per command; valid only if its bit is set.
 
 	/** @brief true if the command was contained in the received string. */

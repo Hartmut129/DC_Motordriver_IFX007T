@@ -28,7 +28,8 @@ extern "C" {
 #include <stdbool.h>
 #include "as5047p.h"
 
-#define inverse360  0.00277777777777   ///< 1/360, converts degrees to revolutions.
+#define DEGREES_PER_TURN 360.0f                    ///< Angle of one revolution [deg].
+#define TURNS_PER_DEGREE (1.0f / DEGREES_PER_TURN)  ///< Converts degrees to revolutions.
 #ifdef ENCODER_AS5047
 #define ENCODERPULSES  (uint32_t)16384 ///< AS5047P resolution: 14 bit = 16384 counts per revolution.
 #endif
@@ -48,11 +49,11 @@ extern "C" {
 	as5047p_handle_t *encoder; ///< AS5047P handle, NULL when using the A/B encoder.
 	volatile float _displacement; ///< Travelled distance in revolutions (signed, fractional).
 	volatile int32_t _rpm;            ///< Current speed in revolutions per minute (signed).
-	float currentangle;        ///< Latest angle reading [deg] (AS5047P angle mode).
-	float oldangle;            ///< Angle reading of the previous call [deg].
-	uint32_t currentcounts;    ///< Latest raw position (AS5047P count mode).
-	uint32_t old_counts;       ///< Raw position of the previous call.
-	float timefactor;          ///< Time of one interrupt cycle in seconds.
+	float currentAngle;        ///< Latest angle reading [deg] (AS5047P angle mode).
+	float lastAngle;            ///< Angle reading of the previous call [deg].
+	uint32_t currentCounts;    ///< Latest raw position (AS5047P count mode).
+	uint32_t lastCounts;       ///< Raw position of the previous call.
+	float updatePeriod;        ///< Time of one interrupt cycle [s].
 }Motordata;
 
 	/**
@@ -128,13 +129,13 @@ extern "C" {
 	/**
 	 * @brief Adapt speed window and PID period to the current speed.
 	 * Call once per PID cycle (A/B encoder; returns the period unchanged otherwise).
-	 * @param pidPeriodMs   Current PID period [ms].
+	 * @param pidPeriodms   Current PID period [ms].
 	 * @param controlActive false while the speed setpoint is 0 (resets to nominal).
 	 * @return PID period to use from now on [ms].
 	 */
-	uint32_t adaptSpeedSampling(uint32_t pidPeriodMs, bool controlActive);
+	uint32_t adaptSpeedSampling(uint32_t pidPeriodms, bool controlActive);
 	/** @brief Current speed window length [ms] (for diagnostics). */
-	uint32_t getSpeedWindowMs(void);
+	uint32_t getSpeedWindowms(void);
 
 
 

@@ -1,5 +1,5 @@
 /*
- * BTS7960.h
+ * BTS7960.hpp
  *
  *  Created on: Mar 18, 2025
  *      Author: Laptop
@@ -14,12 +14,8 @@
  * so the timers keep running unchanged while speed or direction are modified.
  */
 
-#ifndef INC_BTS7960_H_
-#define INC_BTS7960_H_
-
-#ifdef __cplusplus
- extern "C" {
-#endif
+#ifndef INC_BTS7960_HPP_
+#define INC_BTS7960_HPP_
 
 #include "stdint.h"
 #include "main.h"
@@ -81,21 +77,21 @@ class BTS7960
   public:
 	/**
 	 * @brief Constructor for drivers with a single, shared enable pin.
-	 * @param EN     Shared enable pin (stored as right enable only).
-	 * @param L_PWM  PWM output for the "left" direction.
-	 * @param R_PWM  PWM output for the "right" direction.
-	 * @param timer  Currently unused.
+	 * @param enablePin    Shared enable pin (used for both half-bridges).
+	 * @param leftPwmOut   PWM output for the "left" direction.
+	 * @param rightPwmOut  PWM output for the "right" direction.
+	 * @param timerUnused  Not used (kept for interface compatibility).
 	 */
-	BTS7960(Pin EN, Pwm L_PWM, Pwm R_PWM,Pwm timer);
+	BTS7960(Pin enablePin, Pwm leftPwmOut, Pwm rightPwmOut, Pwm timerUnused);
 
 	/**
 	 * @brief Constructor for drivers with separate enable pins per half-bridge.
-	 * @param L_EN   Enable pin of the left half-bridge.
-	 * @param R_EN   Enable pin of the right half-bridge (may be the same as L_EN).
-	 * @param L_PWM  PWM output for the "left" direction.
-	 * @param R_PWM  PWM output for the "right" direction.
+	 * @param leftEnablePin   Enable pin of the left half-bridge.
+	 * @param rightEnablePin  Enable pin of the right half-bridge (may be the same as the left one).
+	 * @param leftPwmOut      PWM output for the "left" direction.
+	 * @param rightPwmOut     PWM output for the "right" direction.
 	 */
-	BTS7960(Pin L_EN, Pin R_EN, Pwm L_PWM, Pwm R_PWM);
+	BTS7960(Pin leftEnablePin, Pin rightEnablePin, Pwm leftPwmOut, Pwm rightPwmOut);
 
 	/** @brief Start the PWM channels and set the enable pins high. */
     void Enable(void);
@@ -117,17 +113,13 @@ class BTS7960
 	void Update(uint16_t pwm);
 
   private:
-	Pin _L_EN;            ///< Enable pin, left half-bridge.
-	Pin _R_EN;            ///< Enable pin, right half-bridge.
-	Pwm _L_PWM;           ///< PWM output, left direction.
-	Pwm _R_PWM;           ///< PWM output, right direction.
-	Pwm active;           ///< Currently active PWM output (copy of _L_PWM or _R_PWM).
+	Pin leftEnable;       ///< Enable pin, left half-bridge.
+	Pin rightEnable;      ///< Enable pin, right half-bridge.
+	Pwm leftPwm;          ///< PWM output, left direction.
+	Pwm rightPwm;         ///< PWM output, right direction.
+	Pwm active;           ///< Currently active PWM output (copy of leftPwm or rightPwm).
 	uint8_t initialised;  ///< 1 once a direction has been selected (or Stop() called).
 	uint8_t running = 0;  ///< 1 while the driver is enabled.
 };
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* INC_BTS7960_H_ */
+#endif /* INC_BTS7960_HPP_ */

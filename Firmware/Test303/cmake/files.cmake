@@ -15,6 +15,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/iwdg.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/main.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/motor_rpm.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/servo.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/telemetry.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/spi.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/stm32f3xx_hal_msp.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/stm32f3xx_it.c"

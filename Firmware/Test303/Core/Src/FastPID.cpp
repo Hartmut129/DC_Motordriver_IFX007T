@@ -1,8 +1,8 @@
 /*
  * FastPID.cpp - single precision floating point PID controller for the
- * STM32F303 (Cortex-M4F). See FastPID.h for the interface description.
+ * STM32F303 (Cortex-M4F). See FastPID.hpp for the interface description.
  */
-#include "FastPID.h"
+#include "FastPID.hpp"
 #include "stm32f3xx.h"   // CMSIS core: __SSAT
 
 #include <math.h>
@@ -11,80 +11,121 @@
 #error "FastPID requires the Cortex-M4 hardware FPU (-mfpu=fpv4-sp-d16 -mfloat-abi=hard)"
 #endif
 
+#define TWO_PI 6.28318530718f   ///< 2 * pi (low pass: omega = 2 * pi * f).
+
 /* ---------------------------------------------------------------------------
  * Cortex-M4F FPU / DSP primitives
  * ------------------------------------------------------------------------- */
 
-/** @brief acc + a * b in one fused VFMA.F32 instruction (single rounding). */
-static inline __attribute__((always_inline)) float fmac(float acc, float a, float b)
+/** @brief accumulator + multiplicand * multiplier in one fused VFMA.F32 instruction (single rounding). */
+static inline __attribute__((always_inline)) float fmac(float accumulator, float multiplicand, float multiplier)
 {
-  __asm__ ("vfma.f32 %0, %1, %2" : "+t"(acc) : "t"(a), "t"(b));
-  return acc;
+  __asm__ ("vfma.f32 %0, %1, %2" : "+t"(accumulator) : "t"(multiplicand), "t"(multiplier));
+  return accumulator;
 }
 
-/** @brief Clamp x to [lo, hi] (VCMP + conditional VMOV). */
-static inline __attribute__((always_inline)) float clampf(float x, float lo, float hi)
+/** @brief Clamp value to [lower, upper] (compiles to VCMP + conditional VMOV). */
+static inline __attribute__((always_inline)) float clampf(float value, float lower, float upper)
 {
-  x = (x > hi) ? hi : x;
-  x = (x < lo) ? lo : x;
-  return x;
+  if (value > upper)
+    value = upper;
+  else if (value < lower)
+    value = lower;
+  return value;
 }
 
 /** @brief Round to nearest (VCVTR.S32.F32, FPSCR default mode) and saturate to int16 (SSAT). */
-static inline __attribute__((always_inline)) int16_t roundSat16(float x)
+static inline __attribute__((always_inline)) int16_t roundSat16(float value)
 {
-  int32_t i;
-  __asm__ ("vcvtr.s32.f32 %0, %0" : "+t"(x));
-  __asm__ ("vmov %0, %1" : "=r"(i) : "t"(x));
-  return (int16_t)__SSAT(i, 16);
+  int32_t rounded;
+  __asm__ ("vcvtr.s32.f32 %0, %0" : "+t"(value));
+  __asm__ ("vmov %0, %1" : "=r"(rounded) : "t"(value));
+  return (int16_t)__SSAT(rounded, PID_OUTPUT_BITS_MAX);
 }
 
 /* ------------------------------------------------------------------------- */
+
+/** @brief Create an unconfigured controller (call configure() before use). */
+FastPID::FastPID() {
+  configFailed = false;
+  stepPropGain = 0.0f;
+  stepIntegralGain = 0.0f;
+  stepDerivGain = 0.0f;
+  sampleRateHz = 1.0f;
+  cutoffHz = 0.0f;
+  alpha = 1.0f;
+  outputMin = 0.0f;
+  outputMax = 0.0f;
+  rateLimit = 0.0f;
+  maxStep = 0.0f;
+  clear();
+}
+
+/** @brief Create and configure a controller (see configure()). */
+FastPID::FastPID(float propGain, float integralGain, float derivGain, float sampleRate,
+                 int bits, bool isSigned) {
+  // Filter and rate limit off; configure() keeps both settings
+  cutoffHz = 0.0f;
+  rateLimit = 0.0f;
+  maxStep = 0.0f;
+  configure(propGain, integralGain, derivGain, sampleRate, bits, isSigned);
+}
 
 /** @brief Destructor (nothing to release). */
 FastPID::~FastPID() {
 }
 
+/** @brief Current derivative filter cutoff [Hz] (0 = off). */
+float FastPID::derivativeFilter() const {
+  return cutoffHz;
+}
+
+/** @brief Return true if a configuration error occurred. */
+bool FastPID::configError() const {
+  return configFailed;
+}
+
 /**
  * @brief Reset the controller state.
  *
- * Clears the integrator and the derivative filter. Coefficients, filter
- * cutoff and output range are not changed.
+ * Clears the integrator and the derivative filter. Gains, filter cutoff and
+ * output range are not changed.
  */
 void FastPID::clear() {
-  sum = 0.0f;
-  errFilt = 0.0f;
-  first = true;
-  lastOut = 0.0f;   // rate limit ramps up from 0 after a reset
+  integrator = 0.0f;
+  errorFiltered = 0.0f;
+  firstStep = true;
+  lastOutput = 0.0f;   // rate limit ramps up from 0 after a reset
 }
 
 /**
  * @brief Set the PID gains.
  *
- * Ki is divided and Kd multiplied by the sample rate, so step() works with
- * per-sample values and needs no time information.
+ * The integral gain is divided and the derivative gain multiplied by the
+ * sample rate, so step() works with per-step values and needs no time
+ * information.
  *
- * @param kp Proportional gain.
- * @param ki Integral gain [1/s].
- * @param kd Derivative gain [s].
- * @param hz Call rate of step() [Hz].
- * @return true if all coefficients are valid, false otherwise.
+ * @param propGain     Proportional gain.
+ * @param integralGain Integral gain [1/s].
+ * @param derivGain    Derivative gain [s].
+ * @param sampleRate   Call rate of step() [Hz].
+ * @return true if all gains are valid, false otherwise.
  */
-bool FastPID::setCoefficients(float kp, float ki, float kd, float hz) {
-  if (!(hz > 0.0f) || !isfinite(hz) ||
-      !(kp >= 0.0f) || !isfinite(kp) ||
-      !(ki >= 0.0f) || !isfinite(ki) ||
-      !(kd >= 0.0f) || !isfinite(kd)) {
-    setCfgErr();
+bool FastPID::setCoefficients(float propGain, float integralGain, float derivGain, float sampleRate) {
+  if (!(sampleRate > 0.0f) || !isfinite(sampleRate) ||
+      !(propGain >= 0.0f) || !isfinite(propGain) ||
+      !(integralGain >= 0.0f) || !isfinite(integralGain) ||
+      !(derivGain >= 0.0f) || !isfinite(derivGain)) {
+    setConfigError();
     return false;
   }
-  rate = hz;
-  gainP = kp;
-  gainI = ki / hz;
-  gainD = kd * hz;
+  sampleRateHz = sampleRate;
+  stepPropGain = propGain;
+  stepIntegralGain = integralGain / sampleRate; // per step: Ki * dt
+  stepDerivGain = derivGain * sampleRate;       // per step: Kd / dt
   updateAlpha();
   updateRateStep();
-  return ! cfgErr;
+  return ! configFailed;
 }
 
 /**
@@ -95,7 +136,7 @@ bool FastPID::setCoefficients(float kp, float ki, float kd, float hz) {
  */
 bool FastPID::setOutputRateLimit(float perSecond) {
   if (!isfinite(perSecond)) {
-    setCfgErr();
+    setConfigError();
     return false;
   }
   if (perSecond > 0.0f)
@@ -103,47 +144,51 @@ bool FastPID::setOutputRateLimit(float perSecond) {
   else
     rateLimit = 0.0f;
   updateRateStep();
-  return ! cfgErr;
+  return ! configFailed;
 }
 
 /**
- * @brief maxStep = rateLimit / rate, so the limit per second does not depend
- *        on the step rate (the PID period may be changed at runtime).
+ * @brief maxStep = rateLimit / sample rate, so the limit per second does not
+ *        depend on the step rate (the PID period may be changed at runtime).
  */
 void FastPID::updateRateStep() {
-  maxStep = rateLimit / rate;
+  maxStep = rateLimit / sampleRateHz;
 }
 
 /**
  * @brief Set the cutoff frequency of the derivative low pass.
  *
  * The filter acts on the error before it is differentiated. Values at or
- * above the Nyquist frequency (hz/2) give only weak filtering.
+ * above the Nyquist frequency (sample rate / 2) give only weak filtering.
  *
- * @param fc Cutoff frequency [Hz]; <= 0 disables the filter.
- * @return true on success, false if fc is not finite.
+ * @param cutoff Cutoff frequency [Hz]; <= 0 disables the filter.
+ * @return true on success, false if cutoff is not finite.
  */
-bool FastPID::setDerivativeFilter(float fc) {
-  if (!isfinite(fc)) {
-    setCfgErr();
+bool FastPID::setDerivativeFilter(float cutoff) {
+  if (!isfinite(cutoff)) {
+    setConfigError();
     return false;
   }
-  cutoff = (fc > 0.0f) ? fc : 0.0f;
+  if (cutoff > 0.0f)
+    cutoffHz = cutoff;
+  else
+    cutoffHz = 0.0f;
   updateAlpha();
-  return ! cfgErr;
+  return ! configFailed;
 }
 
 /**
  * @brief alpha = dt / (tau + dt) with tau = 1/(2*pi*fc), dt = 1/hz.
- *        Equivalent: alpha = w / (1 + w) with w = 2*pi*fc/hz.
+ *        Equivalent: alpha = omega / (1 + omega) with omega = 2*pi*fc/hz.
  */
 void FastPID::updateAlpha() {
-  if (cutoff <= 0.0f) {
+  if (cutoffHz <= 0.0f) {
     alpha = 1.0f;          // filter off: e_f = e
     return;
   }
-  const float w = 6.28318530718f * cutoff / rate;
-  alpha = w / (1.0f + w);
+  // Normalised cutoff (cutoff angular frequency times sample time)
+  const float omega = TWO_PI * cutoffHz / sampleRateHz;
+  alpha = omega / (1.0f + omega);
 }
 
 /**
@@ -151,44 +196,50 @@ void FastPID::updateAlpha() {
  *
  * unsigned: 0 .. 2^bits - 1
  * signed:   -2^(bits-1) .. 2^(bits-1) - 1
- * (for bits == 16 the unsigned maximum is limited to 32767 to fit int16_t).
+ * (for bits == PID_OUTPUT_BITS_MAX the unsigned maximum is limited to
+ * INT16_MAX to fit int16_t).
  *
- * @param bits Output width in bits (1..16).
- * @param sign true for a signed output.
+ * @param bits     Output width in bits (PID_OUTPUT_BITS_MIN..PID_OUTPUT_BITS_MAX).
+ * @param isSigned true for a signed output.
  * @return true on success, false if bits is out of range.
  */
-bool FastPID::setOutputConfig(int bits, bool sign) {
-  if (bits > 16 || bits < 1) {
-    setCfgErr();
+bool FastPID::setOutputConfig(int bits, bool isSigned) {
+  if (bits > PID_OUTPUT_BITS_MAX || bits < PID_OUTPUT_BITS_MIN) {
+    setConfigError();
     return false;
   }
-  if (sign) {
-    outMax = (float)((1L << (bits - 1)) - 1);
-    outMin = -(float)(1L << (bits - 1));
+  if (isSigned) {
+    // Two's complement range of 'bits' bits
+    outputMax = (float)((1L << (bits - 1)) - 1);
+    outputMin = -(float)(1L << (bits - 1));
   }
   else {
-    outMax = (bits == 16) ? 32767.0f : (float)((1L << bits) - 1);
-    outMin = 0.0f;
+    // 0 .. 2^bits - 1, at full width limited to the int16_t result range
+    if (bits == PID_OUTPUT_BITS_MAX)
+      outputMax = (float)INT16_MAX;
+    else
+      outputMax = (float)((1L << bits) - 1);
+    outputMin = 0.0f;
   }
-  return ! cfgErr;
+  return ! configFailed;
 }
 
 /**
  * @brief Set an explicit output range.
  *
- * @param min Minimum output value.
- * @param max Maximum output value (must be greater than min).
- * @return true on success, false if min >= max.
+ * @param minimum Minimum output value.
+ * @param maximum Maximum output value (must be greater than minimum).
+ * @return true on success, false if minimum >= maximum.
  */
-bool FastPID::setOutputRange(int16_t min, int16_t max)
+bool FastPID::setOutputRange(int16_t minimum, int16_t maximum)
 {
-  if (min >= max) {
-    setCfgErr();
+  if (minimum >= maximum) {
+    setConfigError();
     return false;
   }
-  outMin = (float)min;
-  outMax = (float)max;
-  return ! cfgErr;
+  outputMin = (float)minimum;
+  outputMax = (float)maximum;
+  return ! configFailed;
 }
 
 /**
@@ -199,84 +250,84 @@ bool FastPID::setOutputRange(int16_t min, int16_t max)
  *
  * @return true on success, false on any configuration error.
  */
-bool FastPID::configure(float kp, float ki, float kd, float hz, int bits, bool sign) {
+bool FastPID::configure(float propGain, float integralGain, float derivGain, float sampleRate, int bits, bool isSigned) {
   clear();
-  cfgErr = false;
-  setCoefficients(kp, ki, kd, hz);
-  setOutputConfig(bits, sign);
-  return ! cfgErr;
+  configFailed = false;
+  setCoefficients(propGain, integralGain, derivGain, sampleRate);
+  setOutputConfig(bits, isSigned);
+  return ! configFailed;
 }
 
 /**
  * @brief Execute one PID step in floating point.
  *
- * Must be called at the rate 'hz' given in the configuration.
+ * Must be called at the sample rate given in the configuration.
  *
- * @param sp Setpoint.
- * @param fb Feedback (measured value).
+ * @param setpoint Setpoint.
+ * @param feedback Feedback (measured value).
  * @return Controller output, saturated to the configured range.
  */
-float FastPID::stepf(float sp, float fb) {
-  const float err = sp - fb;
+float FastPID::stepf(float setpoint, float feedback) {
+  const float error = setpoint - feedback;
 
   // P
-  float out = gainP * err;
+  float output = stepPropGain * error;
 
-  // I: sum += Ki/hz * err, clamped to the output range (anti wind-up)
-  const float sumBefore = sum;   // for undoing this step's integration at the rate limit
-  if (gainI != 0.0f) {
-    sum = clampf(fmac(sum, gainI, err), outMin, outMax);
-    out += sum;
+  // I: integrator += Ki/hz * error, clamped to the output range (anti wind-up)
+  const float integratorBefore = integrator;   // for undoing this step's integration at the rate limit
+  if (stepIntegralGain != 0.0f) {
+    integrator = clampf(fmac(integrator, stepIntegralGain, error), outputMin, outputMax);
+    output += integrator;
   }
 
   // D: low pass on the error, then backward difference
-  //    e_f = e_f + alpha * (err - e_f)
-  if (first) {
-    errFilt = err;           // start the filter at the current error: no kick
-    first = false;
+  //    e_f = e_f + alpha * (error - e_f)
+  if (firstStep) {
+    errorFiltered = error;   // start the filter at the current error: no kick
+    firstStep = false;
   }
-  else if (gainD != 0.0f) {
-    const float errFiltNew = fmac(errFilt, alpha, err - errFilt);
-    out = fmac(out, gainD, errFiltNew - errFilt);   // out += Kd*hz * delta(e_f)
-    errFilt = errFiltNew;
+  else if (stepDerivGain != 0.0f) {
+    const float errorFilteredNew = fmac(errorFiltered, alpha, error - errorFiltered);
+    output = fmac(output, stepDerivGain, errorFilteredNew - errorFiltered);   // output += Kd*hz * delta(e_f)
+    errorFiltered = errorFilteredNew;
   }
   else {
-    errFilt = fmac(errFilt, alpha, err - errFilt);  // keep filter tracking for kd changes
+    errorFiltered = fmac(errorFiltered, alpha, error - errorFiltered);  // keep filter tracking for kd changes
   }
 
-  out = clampf(out, outMin, outMax);
+  output = clampf(output, outputMin, outputMax);
 
   // Rate limit: change by at most maxStep against the previous output
   if (maxStep > 0.0f) {
-    const float limited = clampf(out, lastOut - maxStep, lastOut + maxStep);
+    const float limited = clampf(output, lastOutput - maxStep, lastOutput + maxStep);
     // Anti wind-up (conditional integration): while the limit holds the output
     // back, undo this step's integration if it pushes further in that direction
-    if ((out > limited && sum > sumBefore) || (out < limited && sum < sumBefore))
-      sum = sumBefore;
-    out = limited;
+    if ((output > limited && integrator > integratorBefore) || (output < limited && integrator < integratorBefore))
+      integrator = integratorBefore;
+    output = limited;
   }
-  lastOut = out;
-  return out;
+  lastOutput = output;
+  return output;
 }
 
 /**
  * @brief Execute one PID step (integer interface).
  *
- * @param sp Setpoint.
- * @param fb Feedback (measured value).
+ * @param setpoint Setpoint.
+ * @param feedback Feedback (measured value).
  * @return Controller output, rounded to nearest and limited to the configured range.
  */
-int16_t FastPID::step(int16_t sp, int16_t fb) {
-  return roundSat16(stepf((float)sp, (float)fb));
+int16_t FastPID::step(int16_t setpoint, int16_t feedback) {
+  return roundSat16(stepf((float)setpoint, (float)feedback));
 }
 
 /**
  * @brief Mark a configuration error.
  *
- * Sets the error flag and zeroes all coefficients, so step() returns
- * (clamped) 0 until the controller is reconfigured.
+ * Sets the error flag and zeroes all gains, so step() returns (clamped) 0
+ * until the controller is reconfigured.
  */
-void FastPID::setCfgErr() {
-  cfgErr = true;
-  gainP = gainI = gainD = 0.0f;
+void FastPID::setConfigError() {
+  configFailed = true;
+  stepPropGain = stepIntegralGain = stepDerivGain = 0.0f;
 }

@@ -36,13 +36,14 @@
 #include <string>
 #include "string.h"
 #include "usbd_cdc_if.h"
-#include "FastPID.h"
-#include "BTS7960.h"
+#include "FastPID.hpp"
+#include "BTS7960.hpp"
 #include "analog.h"
 #include "motor_rpm.h"
 #include "commands.hpp"
 #include "current_control.hpp"
 #include "servo.h"
+#include "telemetry.h"
 #include <math.h>
 /* USER CODE END Includes */
 
@@ -62,11 +63,20 @@
 #define FRICTION_FF_DEFAULT_MA 300.0f
 /// Speed setpoint [rpm] at which the friction feed-forward has faded out to 0.
 #define FRICTION_FF_FADE_RPM 600.0f
-/// Gain scheduling: below this setpoint [rpm] the low-speed gains kpl/kil apply.
-#define GAIN_SCHEDULE_LOW_RPM 200.0f
-/// Gain scheduling: from this setpoint [rpm] on the normal gains kp/ki apply
-/// (linear blend in between).
-#define GAIN_SCHEDULE_HIGH_RPM 500.0f
+
+#define RX_BUFFER_SIZE 100U          ///< Size of the USB command buffer [bytes].
+#define SPEED_KP_DEFAULT 2.0f        ///< Speed PID proportional gain [mA/rpm].
+#define SPEED_KI_DEFAULT 10.0f       ///< Speed PID integral gain [mA/(rpm*s)].
+#define SPEED_KD_DEFAULT 0.0f        ///< Speed PID derivative gain [mA*s/rpm].
+#define DERIV_CUTOFF_DEFAULT_HZ 5.0f ///< Cutoff of the low pass in the speed PID derivative path [Hz].
+#define PID_INITIAL_OUTPUT_BITS 14   ///< Initial speed PID output width; replaced by the current range at startup.
+#define CURRENT_KP_DEFAULT 0.5f      ///< Current PI proportional gain [duty counts per mA].
+#define CURRENT_KI_DEFAULT 500.0f    ///< Current PI integral gain [duty counts per mA*s].
+#define USB_INIT_ATTEMPTS 5          ///< Attempts to start the USB virtual COM port.
+#define USB_INIT_RETRY_DELAY_MS 750U ///< Wait time after every USB start attempt [ms].
+#define COMMAND_POLL_PERIOD_MS 75U   ///< Interval of the USB command polling [ms].
+#define TELEMETRY_DEBUG_RATE_HZ 20.0f ///< Rate of all telemetry streams after debug:1 [Hz].
+#define HOST_KEEPALIVE_MS 1000       ///< Motor keeps running this long after the last command [ms].
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -79,42 +89,39 @@
 /* USER CODE BEGIN PV */
 
 /* ---- USB communication buffers ---- */
-uint8_t TxBuffer[128] = {0}; ///< Outgoing status message (ASCII).
-const uint8_t TxBufferLen = sizeof(TxBuffer);
-uint8_t RxBuffer[100] = {0}; ///< Incoming command string "key:value;...".
-const uint8_t RxBufferLen = sizeof(RxBuffer);
-bool debug = false; ///< Debug mode: extended status output, motor runs without host keep-alive.
+uint8_t RxBuffer[RX_BUFFER_SIZE] = {0}; ///< Incoming command string "key:value;...", 0-terminated.
+uint16_t rxLength = 0;		  ///< Bytes in RxBuffer not executed yet (incomplete command).
+bool debug = false; ///< Debug mode: all telemetry streams on, motor runs without host keep-alive.
 
 /* ---- Variables shared with interrupts (declared extern in main.h) ---- */
 volatile int16_t alive;		 ///< Host keep-alive timer [ms]; reloaded on every received command, decremented in SysTick.
 volatile int64_t counter;	 ///< Total A/B encoder counts since start (updated in TIM4 ISR).
 
 /* ---- Speed controller (outer loop) ---- */
-float kp = 2.0, ki = 10.0, kd = 0.0, hz = 25; ///< Speed PID gains [mA/rpm, mA/(rpm*s), mA*s/rpm] and loop rate [Hz] (USB "kp", "ki", "kd").
-int bits = 14;								 ///< Initial PID output width; the range is set to 0..current limit at startup.
-bool sign = false;							 ///< Unsigned PID output (direction is handled separately).
-FastPID pid(kp, ki, kd, hz, bits, sign);	 ///< Speed controller: setpoint/feedback in RPM, output = current target [mA].
+float speedPropGain = SPEED_KP_DEFAULT;   ///< Speed PID proportional gain [mA/rpm] (USB "kp").
+float speedIntGain = SPEED_KI_DEFAULT;    ///< Speed PID integral gain [mA/(rpm*s)] (USB "ki").
+float speedDerivGain = SPEED_KD_DEFAULT;  ///< Speed PID derivative gain [mA*s/rpm] (USB "kd").
+/// Speed PID loop rate [Hz] = 1000 / pidPeriodms.
+float speedPidRateHz = MILLISECONDS_PER_SECOND_F / (float)SPEED_PID_PERIOD_MIN_MS;
+/// Speed controller: setpoint/feedback in RPM, output = current target [mA]; unsigned
+/// output (direction is handled separately).
+FastPID pid(speedPropGain, speedIntGain, speedDerivGain, speedPidRateHz, PID_INITIAL_OUTPUT_BITS, false);
 
 /* ---- Current controller (inner loop, 10 kHz, current_control.cpp) ---- */
-float ckp = 0.5f;	///< Current PI proportional gain [duty counts per mA] (USB "ckp").
-float cki = 500.0f; ///< Current PI integral gain [duty counts per mA*s] (USB "cki").
-float imax = CURRENT_LIMIT_MA / MILLIAMPERE_PER_AMPERE_F; ///< Current limit [A] (USB "imax", max 7 A).
-float frictionFfMa = FRICTION_FF_DEFAULT_MA; ///< Friction feed-forward current [mA] at 0 rpm (USB "iff" in A).
-float kpLow = 5.0f;  ///< Speed PID kp below GAIN_SCHEDULE_LOW_RPM [mA/rpm] (USB "kpl").
-float kiLow = 30.0f; ///< Speed PID ki below GAIN_SCHEDULE_LOW_RPM [mA/(rpm*s)] (USB "kil").
-uint32_t pidPeriodMs = SPEED_PID_PERIOD_MIN_MS; ///< Current PID period [ms], adapted to the speed (motor_rpm.c); hz = 1000 / pidPeriodMs.
-float kdfc = 5.0;							 ///< Cutoff [Hz] of the low pass in the PID derivative path (tunable via USB "kdf", 0 = off).
-Pin enable = {enable_GPIO_Port, enable_Pin}; ///< Common enable (INH) pin of both half-bridges.
+float currentPropGain = CURRENT_KP_DEFAULT; ///< Current PI proportional gain [duty counts per mA] (USB "ckp").
+float currentIntGain = CURRENT_KI_DEFAULT;  ///< Current PI integral gain [duty counts per mA*s] (USB "cki").
+float currentLimitA = CURRENT_LIMIT_MA / MILLIAMPERE_PER_AMPERE_F; ///< Current limit [A] (USB "imax", max 7 A).
+float frictionFfmA = FRICTION_FF_DEFAULT_MA; ///< Friction feed-forward current [mA] at 0 rpm (USB "iff" in A).
+uint32_t pidPeriodms = SPEED_PID_PERIOD_MIN_MS; ///< Current PID period [ms], adapted to the speed (motor_rpm.c).
+float derivCutoffHz = DERIV_CUTOFF_DEFAULT_HZ; ///< Cutoff [Hz] of the low pass in the PID derivative path (tunable via USB "kdf", 0 = off).
+Pin enablePin = {enable_GPIO_Port, enable_Pin}; ///< Common enable (INH) pin of both half-bridges.
 int16_t setpoint = 0;						 ///< Speed setpoint [RPM], sign = direction.
 
 /* ---- Motor driver (H-bridge) on TIM3 CH3/CH4 ---- */
-// Channel IDs are MOTOR_PWM_CHANNEL_x bit masks (see BTS7960.h), not HAL TIM_CHANNEL_x.
-// TIM1 CH1 was used before; replaced by TIM3 CH3 because of a board defect.
-// Pwm lpwm = {&htim1 ,MOTOR_PWM_CHANNEL_1, &TIM1->CCR1};
-Pwm lpwm = {&htim3, MOTOR_PWM_CHANNEL_3, &TIM3->CCR3};
-Pwm rpwm = {&htim3, MOTOR_PWM_CHANNEL_4, &TIM3->CCR4};
+Pwm leftPwm = {&htim3, MOTOR_PWM_CHANNEL_3, &TIM3->CCR3};
+Pwm rightPwm = {&htim3, MOTOR_PWM_CHANNEL_4, &TIM3->CCR4};
 
-BTS7960 motor(enable, enable, lpwm, rpwm);
+BTS7960 motor(enablePin, enablePin, leftPwm, rightPwm);
 
 /* ---- Encoder / speed measurement ---- */
 #ifdef ENCODER_AS5047
@@ -122,15 +129,14 @@ as5047p_handle_t as5047p; ///< AS5047P magnetic encoder handle.
 #endif
 Motordata motordata;	  ///< Speed/distance measurement state (see motor_rpm.h).
 extern uint32_t pidtimer; ///< ms counter incremented in SysTick, used to schedule the PID loop.
-int32_t y = 0;			  ///< Last PID output.
+int32_t currentTargetmA = 0; ///< Last speed PID output = current target [mA] (telemetry "y").
 
-uint32_t timeold = 0, timeold_print = 0; ///< Timestamps [ms] of the last command poll / status print.
+uint32_t lastPollms = 0;   ///< Time stamp [ms] of the last executed command.
 
 /* ---- Command processing ---- */
-uint16_t forcepwm = 0; ///< Open-loop PWM value set via "pwm" command; != 0 bypasses the PID.
+uint16_t forcedPwm = 0; ///< Open-loop PWM value set via "pwm" command; != 0 bypasses the PID.
 
-uint8_t usb_init_error = 1; ///< 1 while the USB virtual COM port is not ready.
-int16_t timeout;			///< Remaining USB init retries.
+uint8_t usbInitError = 1; ///< 1 while the USB virtual COM port is not ready.
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -141,6 +147,10 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/// USB command of every telemetry topic, in TelemetryTopic order.
+static const CommandId telemetryCommands[TELEMETRY_TOPIC_COUNT] = {
+	CMD_AMP, CMD_VOLT, CMD_RPM, CMD_DIST, CMD_Y, CMD_SETPOINT, CMD_TS, CMD_TP};
 
 /**
  * @brief Friction feed-forward current for a speed setpoint.
@@ -161,32 +171,7 @@ static float frictionFeedForward(int16_t speedSetpoint)
 	if (speed >= FRICTION_FF_FADE_RPM)
 		return 0.0f;
 	// Linear fade: 1 at 0 rpm, 0 at FRICTION_FF_FADE_RPM
-	return frictionFfMa * (1.0f - speed / FRICTION_FF_FADE_RPM);
-}
-
-/**
- * @brief Gain scheduling of the speed PID by the speed setpoint.
- *
- * Stick-slip at low speed needs a faster reacting speed loop, but the same
- * gains overshoot at high speed. Below GAIN_SCHEDULE_LOW_RPM the low-speed
- * gains apply, above GAIN_SCHEDULE_HIGH_RPM the normal gains, linear blend in
- * between. Based on the setpoint (not the measured speed), so stick-slip does
- * not toggle the gains. The integrator is kept, the output does not jump.
- *
- * @param speedSetpoint Speed setpoint [rpm], sign = direction.
- */
-static void scheduleSpeedGains(int16_t speedSetpoint)
-{
-	float speed = fabsf((float)speedSetpoint);
-	// Blend factor: 0 = low-speed gains, 1 = normal gains
-	float blend = (speed - GAIN_SCHEDULE_LOW_RPM) / (GAIN_SCHEDULE_HIGH_RPM - GAIN_SCHEDULE_LOW_RPM);
-	if (blend < 0.0f)
-		blend = 0.0f;
-	if (blend > 1.0f)
-		blend = 1.0f;
-	float kpScheduled = kpLow + blend * (kp - kpLow);
-	float kiScheduled = kiLow + blend * (ki - kiLow);
-	pid.setCoefficients(kpScheduled, kiScheduled, kd, hz);
+	return frictionFfmA * (1.0f - speed / FRICTION_FF_FADE_RPM);
 }
 
 /**
@@ -198,11 +183,11 @@ static void scheduleSpeedGains(int16_t speedSetpoint)
  */
 static void updateSpeedPidRange(void)
 {
-	int16_t minimumMa = -(int16_t)frictionFfMa;
-	int16_t maximumMa = (int16_t)(imax * MILLIAMPERE_PER_AMPERE_F);
-	if (maximumMa <= minimumMa)
-		maximumMa = minimumMa + 1; // FastPID needs min < max
-	pid.setOutputRange(minimumMa, maximumMa);
+	int16_t minimummA = -(int16_t)frictionFfmA;
+	int16_t maximummA = (int16_t)(currentLimitA * MILLIAMPERE_PER_AMPERE_F);
+	if (maximummA <= minimummA)
+		maximummA = minimummA + 1; // FastPID needs min < max
+	pid.setOutputRange(minimummA, maximummA);
 }
 
 /**
@@ -210,8 +195,7 @@ static void updateSpeedPidRange(void)
  *
  * The commands are applied in this fixed order (independent of their order
  * in the received string): speed, steering, active, brake, PID gains,
- * derivative filter, pwm, debug, current PI gains, current limit, friction feed-forward,
- * low-speed gains.
+ * derivative filter, pwm, debug, current PI gains, current limit, friction feed-forward.
  */
 static void applyCommands(const CommandSet &commands)
 {
@@ -244,10 +228,14 @@ static void applyCommands(const CommandSet &commands)
 	{
 		if (commands.isOn(CMD_BRAKE))
 		{
-			// Stop the motor and clear the integrator so it restarts without wind-up
+			// Stop the motor and clear the integrator so it restarts without wind-up.
+			// Setpoint and forced PWM are cleared too, otherwise the next PID cycle
+			// would drive again; the motor stays braked until a new speed/pwm command.
 			currentControlEnable(false);
 			motor.Stop();
 			pid.clear();
+			setpoint = 0;
+			forcedPwm = 0;
 		}
 		else
 		{
@@ -258,24 +246,24 @@ static void applyCommands(const CommandSet &commands)
 	if (commands.has(CMD_KP) || commands.has(CMD_KI) || commands.has(CMD_KD))
 	{
 		if (commands.has(CMD_KP))
-			kp = commands.get(CMD_KP);
+			speedPropGain = commands.get(CMD_KP);
 		if (commands.has(CMD_KI))
-			ki = commands.get(CMD_KI);
+			speedIntGain = commands.get(CMD_KI);
 		if (commands.has(CMD_KD))
-			kd = commands.get(CMD_KD);
-		pid.setCoefficients(kp, ki, kd, hz);
+			speedDerivGain = commands.get(CMD_KD);
+		pid.setCoefficients(speedPropGain, speedIntGain, speedDerivGain, speedPidRateHz);
 	}
 	if (commands.has(CMD_KDF))
 	{
-		kdfc = commands.get(CMD_KDF);
-		pid.setDerivativeFilter(kdfc);
+		derivCutoffHz = commands.get(CMD_KDF);
+		pid.setDerivativeFilter(derivCutoffHz);
 	}
 	if (commands.has(CMD_PWM))
 	{
 		float pwm = commands.get(CMD_PWM);
 		// Magnitude = PWM compare value, sign = direction (open loop: current loop off)
 		currentControlEnable(false);
-		forcepwm = (uint16_t)fabsf(pwm);
+		forcedPwm = (uint16_t)fabsf(pwm);
 		motor.Enable();
 		if (pwm < 0)
 			motor.TurnRight();
@@ -284,45 +272,53 @@ static void applyCommands(const CommandSet &commands)
 	}
 	if (commands.has(CMD_DEBUG))
 	{
-		debug = commands.isOn(CMD_DEBUG);
+		// Switching debug on starts all telemetry streams, switching it off stops
+		// them; repeated debug:1 (keep-alive) does not reset changed rates
+		bool debugRequested = commands.isOn(CMD_DEBUG);
+		if (debugRequested && !debug)
+			telemetryRequestAll(TELEMETRY_DEBUG_RATE_HZ);
+		else if (!debugRequested && debug)
+			telemetryRequestAll(TELEMETRY_STOP);
+		debug = debugRequested;
 	}
 	// Current PI gains: update only the received ones, then reload both
 	if (commands.has(CMD_CKP) || commands.has(CMD_CKI))
 	{
 		if (commands.has(CMD_CKP))
-			ckp = commands.get(CMD_CKP);
+			currentPropGain = commands.get(CMD_CKP);
 		if (commands.has(CMD_CKI))
-			cki = commands.get(CMD_CKI);
-		currentControlSetGains(ckp, cki);
+			currentIntGain = commands.get(CMD_CKI);
+		currentControlSetGains(currentPropGain, currentIntGain);
 	}
 	if (commands.has(CMD_IMAX))
 	{
 		// Current limit [A]: limits the current loop and the speed PID output
-		float limitMa = commands.get(CMD_IMAX) * MILLIAMPERE_PER_AMPERE_F;
-		if (limitMa > CURRENT_LIMIT_MA)
-			limitMa = CURRENT_LIMIT_MA;
-		if (!(limitMa > 0.0f))
-			limitMa = 0.0f;
-		imax = limitMa / MILLIAMPERE_PER_AMPERE_F;
-		currentControlSetLimit(limitMa);
+		float limitmA = commands.get(CMD_IMAX) * MILLIAMPERE_PER_AMPERE_F;
+		if (limitmA > CURRENT_LIMIT_MA)
+			limitmA = CURRENT_LIMIT_MA;
+		else if (!(limitmA > 0.0f)) // also catches NaN
+			limitmA = 0.0f;
+		currentLimitA = limitmA / MILLIAMPERE_PER_AMPERE_F;
+		currentControlSetLimit(limitmA);
 		updateSpeedPidRange();
 	}
 	if (commands.has(CMD_IFF))
 	{
 		// Friction feed-forward [A], 0 = off; the current loop clamps to the limit
-		float feedForwardMa = commands.get(CMD_IFF) * MILLIAMPERE_PER_AMPERE_F;
-		if (!(feedForwardMa > 0.0f))
-			feedForwardMa = 0.0f;
-		if (feedForwardMa > CURRENT_LIMIT_MA)
-			feedForwardMa = CURRENT_LIMIT_MA;
-		frictionFfMa = feedForwardMa;
+		float feedForwardmA = commands.get(CMD_IFF) * MILLIAMPERE_PER_AMPERE_F;
+		if (!(feedForwardmA > 0.0f)) // also catches NaN
+			feedForwardmA = 0.0f;
+		else if (feedForwardmA > CURRENT_LIMIT_MA)
+			feedForwardmA = CURRENT_LIMIT_MA;
+		frictionFfmA = feedForwardmA;
 		updateSpeedPidRange();
 	}
-	// Low-speed gains, applied by scheduleSpeedGains() in the next PID cycle
-	if (commands.has(CMD_KPL))
-		kpLow = commands.get(CMD_KPL);
-	if (commands.has(CMD_KIL))
-		kiLow = commands.get(CMD_KIL);
+	// Telemetry requests: value = rate [Hz], 0 = one-shot, < 0 = stop (telemetry.h)
+	for (uint32_t topic = 0; topic < TELEMETRY_TOPIC_COUNT; topic++)
+	{
+		if (commands.has(telemetryCommands[topic]))
+			telemetryRequest((TelemetryTopic)topic, commands.get(telemetryCommands[topic]));
+	}
 }
 
 /* USER CODE END 0 */
@@ -368,28 +364,32 @@ int main(void)
 	MX_I2C1_Init();
 
 	// MX_TIM8_Init();  // Servo PWM
-#ifdef RELEASE
+	// Independent watchdog (~1.6 s), active in every build. Frozen while the
+	// debugger halts the CPU, so debugging does not cause resets. After a hang
+	// (e.g. HardFault, motor already switched off there) the board restarts.
+	__HAL_DBGMCU_FREEZE_IWDG();
 	MX_IWDG_Init();
-#endif
 
 	/* USER CODE BEGIN 2 */
-	pid.setDerivativeFilter(kdfc); // low pass in the D path (fc = kdfc Hz)
+	pid.setDerivativeFilter(derivCutoffHz); // low pass in the D path
 	pid.setOutputRateLimit(PID_OUTPUT_RATE_LIMIT); // ramp the current target, limits current peaks on steps
 	updateSpeedPidRange(); // speed PID output = current target -iff..7000 mA (+ feed-forward)
-	currentControlInit(ckp, cki);						// inner current PI (10 kHz)
+	currentControlInit(currentPropGain, currentIntGain);						// inner current PI (10 kHz)
 	currentControlSetLimit(CURRENT_LIMIT_MA);
 
-	// Initialise the USB virtual COM port. Up to 5 attempts; the LED toggles
+	// Initialise the USB virtual COM port. Up to USB_INIT_ATTEMPTS attempts; the LED toggles
 	// on every attempt. If all attempts fail, the firmware keeps running
-	// without USB communication (usb_init_error stays 1).
-	timeout = 5;
-	while (usb_init_error && timeout)
+	// without USB communication (usbInitError stays 1).
+	int usbAttemptsLeft = USB_INIT_ATTEMPTS;
+	while (usbInitError && usbAttemptsLeft > 0)
 	{
+		HAL_IWDG_Refresh(&hiwdg); // all attempts together take longer than the watchdog timeout
 		MX_USB_DEVICE_Init();
-		usb_init_error = vcp_init();
+		usbInitError = vcp_init();
 		HAL_GPIO_TogglePin(led_GPIO_Port, led_Pin);
-		timeout--;
-		HAL_Delay(750);
+		usbAttemptsLeft--;
+		HAL_Delay(USB_INIT_RETRY_DELAY_MS);
+		HAL_IWDG_Refresh(&hiwdg);
 	}
 	counter = 0;
 
@@ -404,6 +404,8 @@ int main(void)
 
 	// Initialise the speed measurement for the selected encoder type (main.h).
 	// Argument 2 = period of the TIM4 update interrupt in 72 MHz timer ticks.
+	// Period of the TIM4 update interrupt (speed measurement) in 72 MHz timer ticks
+	uint32_t speedTimerTicks = (TIM4->PSC + 1) * (TIM4->ARR + 1);
 #ifdef ENCODER_AS5047
 	as5047p_make_handle(&as5047p_spi_send,
 						&as5047p_spi_read,
@@ -412,12 +414,21 @@ int main(void)
 						&as5047p_delay,
 						&as5047p);
 
-	initMotorRPM(&as5047p, (TIM4->PSC + 1) * (TIM4->ARR + 1), &motordata);
+	initMotorRPM(&as5047p, speedTimerTicks, &motordata);
 #endif
 
 #ifdef ENCODER_AB
-	initMotorRPM(NULL, (TIM4->PSC + 1) * (TIM4->ARR + 1), &motordata);
+	initMotorRPM(NULL, speedTimerTicks, &motordata);
 #endif
+
+	// Telemetry: rates at which the values are calculated (stream rate limit)
+	float speedSampleRateHz = (float)SystemCoreClock / (float)speedTimerTicks;
+	telemetrySetSourceRate(TELEMETRY_CURRENT, CURRENT_LOOP_HZ);
+	telemetrySetSourceRate(TELEMETRY_VOLTAGE, CURRENT_LOOP_HZ / ANALOG_INJECTED_PERIODS);
+	telemetrySetSourceRate(TELEMETRY_SPEED, speedSampleRateHz);
+	telemetrySetSourceRate(TELEMETRY_DISTANCE, speedSampleRateHz);
+	for (uint32_t topic = TELEMETRY_TARGET; topic <= TELEMETRY_PERIOD; topic++)
+		telemetrySetSourceRate((TelemetryTopic)topic, speedPidRateHz); // speed PID cycle
 
 	// TIM3 runs permanently: motor PWM (CH3/CH4, centre-aligned 10 kHz) and the
 	// ADC trigger (CH1 -> TRGO) for the current measurement, also with the motor off
@@ -435,73 +446,73 @@ int main(void)
 	//-------------------------------------------------------------------------------------------
 	// Main loop (cooperative scheduling, no RTOS):
 	//  (current measurement and current loop run in the DMA interrupt, 10 kHz)
-	//  2. Every 75 ms: poll USB for commands and execute them
-	//  3. Every 50 ms: send status message over USB
-	//  4. Every pidPeriodMs ms (40..320 ms, adapted to the speed): run the PID speed controller
+	//  2. Every COMMAND_POLL_PERIOD_MS: poll USB for commands and execute them
+	//  3. Every loop: send the requested telemetry values over USB
+	//  4. Every pidPeriodms ms (40..320 ms, adapted to the speed): run the PID speed controller
 	//-------------------------------------------------------------------------------------------
 
 	while (1)
 	{
-#ifdef RELEASE
-		HAL_IWDG_Refresh(&hiwdg);
-#endif
+		HAL_IWDG_Refresh(&hiwdg); // watchdog: main loop is alive
 		/* USER CODE END WHILE */
 
 		/* USER CODE BEGIN 3 */
 		//-------------------------------------------------------------------------------------------
-		// 2. Command reception (every 75 ms after the last received command).
+		// 2. Command reception (every COMMAND_POLL_PERIOD_MS after the last received command).
 		//    Format "key:value;..."; supported keys see commands.hpp.
 		//-------------------------------------------------------------------------------------------
 
-		if (HAL_GetTick() - timeold >= 75)
+		if (HAL_GetTick() - lastPollms >= COMMAND_POLL_PERIOD_MS)
 		{
 
 			HAL_GPIO_WritePin(led_GPIO_Port, led_Pin, SET);
 
-			memset(RxBuffer, 0, sizeof(RxBuffer));
-			memset(TxBuffer, 0, sizeof(TxBuffer));
-
-			// Note: RxBuffer only holds 100 bytes, but up to 255 bytes are requested.
-			int len = vcp_recv(RxBuffer, 255); // Read up to 255 bytes
-			if (len > 1)					   // If some data was read, do something
+			// Append new bytes behind the not yet executed rest, never more than
+			// the free space (one byte stays free for the terminating 0). Unread
+			// bytes stay in the USB FIFO for the next poll.
+			int receivedLength = vcp_recv(RxBuffer + rxLength, (uint16_t)(sizeof(RxBuffer) - 1U - rxLength));
+			if (receivedLength > 0)
 			{
-				alive = 1000; // ms to timeout
-				CommandSet commands;
-				if (parseCommands((const char *)RxBuffer, commands) > 0) // decode (commands.cpp)
-					applyCommands(commands);								  // execute
+				rxLength += (uint16_t)receivedLength;
+				RxBuffer[rxLength] = 0;
 
-				timeold = HAL_GetTick();
+				// Execute only complete commands (up to the last ';'), keep the rest,
+				// e.g. "speed:10" of "speed:1000;" split over two USB packets
+				char *lastSeparator = strrchr((char *)RxBuffer, ';');
+				if (lastSeparator != nullptr)
+				{
+					alive = HOST_KEEPALIVE_MS; // restart the keep-alive timeout
+					CommandSet commands;
+					if (parseCommands((const char *)RxBuffer, commands) > 0) // decode (commands.cpp)
+						applyCommands(commands);								  // execute
+
+					// Move the incomplete rest behind the last ';' to the buffer start
+					uint16_t executed = (uint16_t)(lastSeparator - (char *)RxBuffer) + 1U;
+					rxLength -= executed;
+					memmove(RxBuffer, RxBuffer + executed, rxLength);
+					RxBuffer[rxLength] = 0;
+					lastPollms = HAL_GetTick();
+				}
+				else if (rxLength >= sizeof(RxBuffer) - 1U)
+				{
+					// Full buffer without any ';': no valid command, discard it
+					rxLength = 0;
+					RxBuffer[0] = 0;
+				}
 			}
 		}
 
 		//-------------------------------------------------------------------------------------------
-		// 3. Status output every 50 ms:
-		//    "dist:<rev>,speed:<rpm>,volt:<V>,amp:<A>"  (debug mode: + current target y [mA],
-		//    setpoint, speed window ts [ms] and PID period tp [ms])
-		//    amp = mean on-phase motor current since the last message.
+		// 3. Telemetry output: values requested over USB (one-shot / streams), queued
+		//    where they are calculated (interrupts, PID cycle), see telemetry.h
 		//-------------------------------------------------------------------------------------------
-		if (HAL_GetTick() - timeold_print >= 50)
-		{
-			analogProcess(); // average of the current samples of the last 50 ms
-			if (debug)
-				snprintf((char *)TxBuffer, sizeof(TxBuffer),
-						"DEBUG dist:%.3f,speed:%.3f,volt:%.3f,amp:%.3f,y:%li,setpoint:%i,ts:%lu,tp:%lu\n\r",
-						getRotations(), (float)getRpm(), analogBatteryVoltage(), analogMotorCurrent(), y,
-						setpoint, getSpeedWindowMs(), pidPeriodMs);
-			else
-				snprintf((char *)TxBuffer, sizeof(TxBuffer),
-						"dist:%.3f,speed:%.3f,volt:%.3f,amp:%.3f\n\r",
-						getRotations(), (float)getRpm(), analogBatteryVoltage(), analogMotorCurrent());
-			if (!usb_init_error)
-				vcp_send(TxBuffer, strlen((const char *)TxBuffer));
-
-			timeold_print = HAL_GetTick();
-		}
+		if (!usbInitError)
+			telemetrySend(vcp_send);
 
 		//-------------------------------------------------------------------------------------------
 		// PID loop
-		// 4. Speed control, executed every pidPeriodMs ms (40 ms nominal, longer at low speed).
-		//    Cascade: the speed PID output y is the current target [mA] of the inner
+		// 4. Speed control, executed every pidPeriodms ms (40 ms nominal, longer at low speed).
+		//    Cascade: the speed PID output currentTargetmA is the current target [mA] of the inner
 		//    current loop (10 kHz, current_control.cpp), which sets the duty cycle.
 		//    The controller works on absolute values (|setpoint|, |rpm|); the
 		//    direction is set separately via TurnLeft()/TurnRight().
@@ -509,37 +520,39 @@ int main(void)
 		//    speed PID (only while host is alive or in debug mode) > stop when
 		//    setpoint is 0 > current target 0.
 		//-------------------------------------------------------------------------------------------
-		if (pidtimer >= pidPeriodMs)
+		if (pidtimer >= pidPeriodms)
 		{ // Pid scheduler using Systick
 			pidtimer = 0;
-			scheduleSpeedGains(setpoint); // gains for this setpoint (low / blend / normal)
 			if (setpoint)
-				y = pid.step(abs(setpoint), (int16_t)abs(getRpm()));
+				currentTargetmA = pid.step(abs(setpoint), (int16_t)abs(getRpm()));
 			else
-				y = 0;
+				currentTargetmA = 0;
 
 			// Adapt speed window and PID period to the current speed (motor_rpm.c).
-			// A new period changes the per-sample gains (Ki/hz, Kd*hz); they are
-			// reloaded with the new hz by scheduleSpeedGains() in the next cycle.
-			uint32_t newPeriodMs = adaptSpeedSampling(pidPeriodMs, setpoint != 0);
-			if (newPeriodMs != pidPeriodMs)
+			// A new period changes the per-sample gains (Ki / rate, Kd * rate), so the
+			// gains are reloaded with the new rate.
+			uint32_t newPeriodms = adaptSpeedSampling(pidPeriodms, setpoint != 0);
+			if (newPeriodms != pidPeriodms)
 			{
-				pidPeriodMs = newPeriodMs;
-				hz = MILLISECONDS_PER_SECOND_F / (float)pidPeriodMs;
+				pidPeriodms = newPeriodms;
+				speedPidRateHz = MILLISECONDS_PER_SECOND_F / (float)pidPeriodms;
+				pid.setCoefficients(speedPropGain, speedIntGain, speedDerivGain, speedPidRateHz);
+				for (uint32_t topic = TELEMETRY_TARGET; topic <= TELEMETRY_PERIOD; topic++)
+					telemetrySetSourceRate((TelemetryTopic)topic, speedPidRateHz);
 			}
-			if (forcepwm)
+			if (forcedPwm)
 			{
 				// Open-loop mode: fixed PWM, current loop off, speed PID reset
 				currentControlEnable(false);
-				motor.Update(forcepwm);
+				motor.Update(forcedPwm);
 				pid.clear();
-				y = forcepwm;
+				currentTargetmA = forcedPwm;
 			}
 			else if (setpoint && (alive > 0 || debug))
 			{
 				// Closed-loop mode: speed PID output + friction feed-forward = current
 				// target of the inner loop
-				currentControlSetTarget((float)y + frictionFeedForward(setpoint));
+				currentControlSetTarget((float)currentTargetmA + frictionFeedForward(setpoint));
 				currentControlEnable(true);
 			}
 			else if (!setpoint)
@@ -553,6 +566,12 @@ int main(void)
 				// Host keep-alive lost: no driving current (motor coasts)
 				currentControlSetTarget(0.0f);
 			}
+
+			// Controller values on request over USB (stream / one-shot)
+			telemetrySample(TELEMETRY_TARGET, (float)currentTargetmA);
+			telemetrySample(TELEMETRY_SETPOINT, (float)setpoint);
+			telemetrySample(TELEMETRY_WINDOW, (float)getSpeedWindowms());
+			telemetrySample(TELEMETRY_PERIOD, (float)pidPeriodms);
 		}
 	}
 	/* USER CODE END 3 */

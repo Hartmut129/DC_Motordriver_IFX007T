@@ -44,12 +44,12 @@ bool currentControlSetGains(float kp, float ki);
  * @brief Set the current target [mA], clamped to 0 .. current limit.
  * Called by the speed PID.
  */
-void currentControlSetTarget(float targetMa);
+void currentControlSetTarget(float targetmA);
 
 /**
  * @brief Set the current limit [mA], clamped to 0 .. CURRENT_LIMIT_MA (USB "imax").
  */
-void currentControlSetLimit(float limitMa);
+void currentControlSetLimit(float limitmA);
 
 /**
  * @brief Enable or disable the loop. Enabling after a pause starts from a
@@ -59,9 +59,9 @@ void currentControlEnable(bool enable);
 
 /**
  * @brief One PI step. Called from the DMA interrupt once per PWM period.
- * @param measuredMa Motor current in the on-phase [mA].
+ * @param measuredmA Motor current in the on-phase [mA].
  */
-void currentControlStep(float measuredMa);
+void currentControlStep(float measuredmA);
 
 #ifdef __cplusplus
 }
